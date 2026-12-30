@@ -238,7 +238,9 @@ pub fn runs_detached(command: &str) -> bool {
 // Untrusted shell output prefix matching
 // ---------------------------------------------------------------------------------------
 
+const MAX_TAINT_COMMAND_BYTES: usize = 16 * 1024;
 const MAX_TAINT_DEPTH: usize = 16;
+const MAX_TAINT_PARSE_DEPTH: usize = 32;
 
 /// Return `true` when any normalized pipeline stage, subshell, brace group, control-flow clause,
 /// command/process substitution, or wrapper-launched subcommand in `command` matches one of
@@ -270,6 +272,9 @@ pub fn command_matches_untrusted_prefixes(command: &str, prefixes: &[String]) ->
     if parsed_prefixes.is_empty() {
         return false;
     }
+    if command.len() > MAX_TAINT_COMMAND_BYTES {
+        return true;
+    }
     taint_matches(command, &parsed_prefixes, 0)
 }
 
@@ -294,10 +299,15 @@ struct PendingHeredoc {
 }
 
 fn taint_matches(command: &str, parsed_prefixes: &[Vec<String>], depth: usize) -> bool {
-    if depth >= MAX_TAINT_DEPTH {
+    if depth >= MAX_TAINT_DEPTH
+        || depth >= MAX_TAINT_PARSE_DEPTH
+        || command.len() > MAX_TAINT_COMMAND_BYTES
+    {
         return true;
     }
-    let (segments, subscripts) = lex_taint(command);
+    let Some((segments, subscripts)) = lex_taint(command, depth) else {
+        return true;
+    };
     if subscripts
         .iter()
         .any(|sub| taint_matches(sub, parsed_prefixes, depth + 1))
@@ -1272,7 +1282,16 @@ fn skip_line_cont(chars: &[char], i: usize) -> Option<usize> {
     None
 }
 
-fn extract_command_subst(chars: &[char], start: usize) -> (String, usize) {
+fn extract_command_subst(
+    chars: &[char],
+    start: usize,
+    parse_depth: usize,
+    overflow: &mut bool,
+) -> (String, usize) {
+    if *overflow || parse_depth >= MAX_TAINT_PARSE_DEPTH {
+        *overflow = true;
+        return (String::new(), chars.len());
+    }
     let mut i = start;
     let mut depth = 1usize;
     let mut at_word_start = true;
@@ -1306,7 +1325,11 @@ fn extract_command_subst(chars: &[char], start: usize) -> (String, usize) {
                         continue;
                     }
                     if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
-                        let (_, next) = extract_command_subst(chars, i + 2);
+                        let (_, next) =
+                            extract_command_subst(chars, i + 2, parse_depth + 1, overflow);
+                        if *overflow {
+                            return (String::new(), chars.len());
+                        }
                         i = next;
                         continue;
                     }
@@ -1371,7 +1394,17 @@ fn extract_backticks(chars: &[char], start: usize) -> (String, usize) {
     (out, chars.len())
 }
 
-fn extract_braced_param(chars: &[char], start: usize, subscripts: &mut Vec<String>) -> usize {
+fn extract_braced_param(
+    chars: &[char],
+    start: usize,
+    subscripts: &mut Vec<String>,
+    parse_depth: usize,
+    overflow: &mut bool,
+) -> usize {
+    if *overflow || parse_depth >= MAX_TAINT_PARSE_DEPTH {
+        *overflow = true;
+        return chars.len();
+    }
     let mut i = start;
     let mut depth = 1usize;
     while i < chars.len() {
@@ -1399,11 +1432,15 @@ fn extract_braced_param(chars: &[char], start: usize, subscripts: &mut Vec<Strin
                     }
                     if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
                         if chars.get(i + 2) == Some(&'(') {
-                            i = extract_arith(chars, i + 3, subscripts);
+                            i = extract_arith(chars, i + 3, subscripts, parse_depth + 1, overflow);
                         } else {
-                            let (sub, next) = extract_command_subst(chars, i + 2);
+                            let (sub, next) =
+                                extract_command_subst(chars, i + 2, parse_depth + 1, overflow);
                             subscripts.push(sub);
                             i = next;
+                        }
+                        if *overflow {
+                            return chars.len();
                         }
                         continue;
                     }
@@ -1422,11 +1459,15 @@ fn extract_braced_param(chars: &[char], start: usize, subscripts: &mut Vec<Strin
             }
             '$' if chars.get(i + 1) == Some(&'(') => {
                 if chars.get(i + 2) == Some(&'(') {
-                    i = extract_arith(chars, i + 3, subscripts);
+                    i = extract_arith(chars, i + 3, subscripts, parse_depth + 1, overflow);
                 } else {
-                    let (sub, next) = extract_command_subst(chars, i + 2);
+                    let (sub, next) =
+                        extract_command_subst(chars, i + 2, parse_depth + 1, overflow);
                     subscripts.push(sub);
                     i = next;
+                }
+                if *overflow {
+                    return chars.len();
                 }
             }
             '`' => {
@@ -1453,7 +1494,17 @@ fn extract_braced_param(chars: &[char], start: usize, subscripts: &mut Vec<Strin
 
 /// Consume `(( ... ))` starting right after the opening `((`, extracting any embedded
 /// `$(...)` or `` `...` `` substitutions into `subscripts`.
-fn extract_arith(chars: &[char], start: usize, subscripts: &mut Vec<String>) -> usize {
+fn extract_arith(
+    chars: &[char],
+    start: usize,
+    subscripts: &mut Vec<String>,
+    parse_depth: usize,
+    overflow: &mut bool,
+) -> usize {
+    if *overflow || parse_depth >= MAX_TAINT_PARSE_DEPTH {
+        *overflow = true;
+        return chars.len();
+    }
     let mut i = start;
     let mut paren_depth = 2usize;
     while i < chars.len() {
@@ -1480,7 +1531,11 @@ fn extract_arith(chars: &[char], start: usize, subscripts: &mut Vec<String>) -> 
                         continue;
                     }
                     if chars[i] == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) != Some(&'(') {
-                        let (sub, next) = extract_command_subst(chars, i + 2);
+                        let (sub, next) =
+                            extract_command_subst(chars, i + 2, parse_depth + 1, overflow);
+                        if *overflow {
+                            return chars.len();
+                        }
                         subscripts.push(sub);
                         i = next;
                         continue;
@@ -1499,7 +1554,11 @@ fn extract_arith(chars: &[char], start: usize, subscripts: &mut Vec<String>) -> 
                 }
             }
             '$' if chars.get(i + 1) == Some(&'(') && chars.get(i + 2) != Some(&'(') => {
-                let (sub, next) = extract_command_subst(chars, i + 2);
+                let (sub, next) =
+                    extract_command_subst(chars, i + 2, parse_depth + 1, overflow);
+                if *overflow {
+                    return chars.len();
+                }
                 subscripts.push(sub);
                 i = next;
             }
@@ -1525,7 +1584,16 @@ fn extract_arith(chars: &[char], start: usize, subscripts: &mut Vec<String>) -> 
     chars.len()
 }
 
-fn extract_subscripts_in_text(text: &str, subscripts: &mut Vec<String>) {
+fn extract_subscripts_in_text(
+    text: &str,
+    subscripts: &mut Vec<String>,
+    parse_depth: usize,
+    overflow: &mut bool,
+) {
+    if *overflow || parse_depth >= MAX_TAINT_PARSE_DEPTH {
+        *overflow = true;
+        return;
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
@@ -1537,11 +1605,15 @@ fn extract_subscripts_in_text(text: &str, subscripts: &mut Vec<String>) {
             '\\' => i = (i + 2).min(chars.len()),
             '$' if chars.get(i + 1) == Some(&'(') => {
                 if chars.get(i + 2) == Some(&'(') {
-                    i = extract_arith(&chars, i + 3, subscripts);
+                    i = extract_arith(&chars, i + 3, subscripts, parse_depth + 1, overflow);
                 } else {
-                    let (sub, next) = extract_command_subst(&chars, i + 2);
+                    let (sub, next) =
+                        extract_command_subst(&chars, i + 2, parse_depth + 1, overflow);
                     subscripts.push(sub);
                     i = next;
+                }
+                if *overflow {
+                    return;
                 }
             }
             '`' => {
@@ -1560,7 +1632,20 @@ fn lex_one_word(
     chars: &[char],
     mut i: usize,
     subscripts: &mut Vec<String>,
+    parse_depth: usize,
+    overflow: &mut bool,
 ) -> (TaintWord, bool, usize) {
+    if *overflow || parse_depth >= MAX_TAINT_PARSE_DEPTH {
+        *overflow = true;
+        return (
+            TaintWord {
+                text: String::new(),
+                dynamic_dollar: true,
+            },
+            false,
+            chars.len(),
+        );
+    }
     while i < chars.len() && matches!(chars[i], ' ' | '\t') {
         i += 1;
     }
@@ -1590,7 +1675,18 @@ fn lex_one_word(
             }
             '"' => {
                 quoted = true;
-                i = lex_double_quoted(chars, i + 1, &mut text, &mut dynamic_dollar, subscripts);
+                i = lex_double_quoted(
+                    chars,
+                    i + 1,
+                    &mut text,
+                    &mut dynamic_dollar,
+                    subscripts,
+                    parse_depth + 1,
+                    overflow,
+                );
+                if *overflow {
+                    break;
+                }
             }
             '\\' => {
                 quoted = true;
@@ -1609,7 +1705,12 @@ fn lex_one_word(
                     &mut dynamic_dollar,
                     &mut quoted,
                     subscripts,
+                    parse_depth + 1,
+                    overflow,
                 );
+                if *overflow {
+                    break;
+                }
             }
             '`' => {
                 let (sub, next) = extract_backticks(chars, i + 1);
@@ -1633,7 +1734,13 @@ fn lex_double_quoted(
     text: &mut String,
     dynamic_dollar: &mut bool,
     subscripts: &mut Vec<String>,
+    parse_depth: usize,
+    overflow: &mut bool,
 ) -> usize {
+    if *overflow || parse_depth >= MAX_TAINT_PARSE_DEPTH {
+        *overflow = true;
+        return chars.len();
+    }
     while i < chars.len() {
         if let Some(next) = skip_line_cont(chars, i) {
             i = next;
@@ -1656,17 +1763,24 @@ fn lex_double_quoted(
             '$' => {
                 if chars.get(i + 1) == Some(&'(') {
                     if chars.get(i + 2) == Some(&'(') {
-                        i = extract_arith(chars, i + 3, subscripts);
+                        i = extract_arith(chars, i + 3, subscripts, parse_depth + 1, overflow);
                         text.push('0');
                     } else {
-                        let (sub, next) = extract_command_subst(chars, i + 2);
+                        let (sub, next) =
+                            extract_command_subst(chars, i + 2, parse_depth + 1, overflow);
                         subscripts.push(sub);
                         *dynamic_dollar = true;
                         text.push_str("__subst__");
                         i = next;
                     }
+                    if *overflow {
+                        return chars.len();
+                    }
                 } else if chars.get(i + 1) == Some(&'{') {
-                    i = extract_braced_param(chars, i + 2, subscripts);
+                    i = extract_braced_param(chars, i + 2, subscripts, parse_depth + 1, overflow);
+                    if *overflow {
+                        return chars.len();
+                    }
                     *dynamic_dollar = true;
                     text.push_str("__var__");
                 } else if chars.get(i + 1).is_some_and(|&nc| nc != '"' && !nc.is_whitespace()) {
@@ -1694,6 +1808,7 @@ fn lex_double_quoted(
     chars.len()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lex_dollar(
     chars: &[char],
     i: usize,
@@ -1701,15 +1816,21 @@ fn lex_dollar(
     dynamic_dollar: &mut bool,
     quoted: &mut bool,
     subscripts: &mut Vec<String>,
+    parse_depth: usize,
+    overflow: &mut bool,
 ) -> usize {
+    if *overflow || parse_depth >= MAX_TAINT_PARSE_DEPTH {
+        *overflow = true;
+        return chars.len();
+    }
     match chars.get(i + 1) {
         Some(&'(') => {
             if chars.get(i + 2) == Some(&'(') {
-                let next = extract_arith(chars, i + 3, subscripts);
+                let next = extract_arith(chars, i + 3, subscripts, parse_depth + 1, overflow);
                 text.push('0');
                 next
             } else {
-                let (sub, next) = extract_command_subst(chars, i + 2);
+                let (sub, next) = extract_command_subst(chars, i + 2, parse_depth + 1, overflow);
                 subscripts.push(sub);
                 *dynamic_dollar = true;
                 text.push_str("__subst__");
@@ -1717,7 +1838,7 @@ fn lex_dollar(
             }
         }
         Some(&'{') => {
-            let next = extract_braced_param(chars, i + 2, subscripts);
+            let next = extract_braced_param(chars, i + 2, subscripts, parse_depth + 1, overflow);
             *dynamic_dollar = true;
             text.push_str("__var__");
             next
@@ -1743,7 +1864,15 @@ fn lex_dollar(
         Some(&'"') => {
             *dynamic_dollar = true;
             *quoted = true;
-            lex_double_quoted(chars, i + 2, text, dynamic_dollar, subscripts)
+            lex_double_quoted(
+                chars,
+                i + 2,
+                text,
+                dynamic_dollar,
+                subscripts,
+                parse_depth + 1,
+                overflow,
+            )
         }
         Some(&nc) if !nc.is_whitespace() && !matches!(nc, ';' | '&' | '|' | '(' | ')') => {
             *dynamic_dollar = true;
@@ -1763,11 +1892,15 @@ fn seg_at_command_pos(segments: &[TaintSegment]) -> bool {
         .is_none_or(|seg| seg.words.iter().all(|w| is_control_keyword(&w.text)))
 }
 
-fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
+fn lex_taint(command: &str, parse_depth: usize) -> Option<(Vec<TaintSegment>, Vec<String>)> {
+    if parse_depth >= MAX_TAINT_PARSE_DEPTH {
+        return None;
+    }
     let chars: Vec<char> = command.chars().collect();
     let mut segments = vec![TaintSegment::default()];
     let mut subscripts = Vec::new();
     let mut pending_heredocs: Vec<PendingHeredoc> = Vec::new();
+    let mut overflow = false;
 
     let mut cur_text = String::new();
     let mut cur_in_word = false;
@@ -1849,6 +1982,9 @@ fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
 
     let mut i = 0usize;
     while i < chars.len() {
+        if overflow {
+            return None;
+        }
         if let Some(next) = skip_line_cont(&chars, i) {
             i = next;
             continue;
@@ -1906,6 +2042,8 @@ fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
                 &mut cur_text,
                 &mut cur_dynamic_dollar,
                 &mut subscripts,
+                parse_depth + 1,
+                &mut overflow,
             );
             continue;
         }
@@ -1931,6 +2069,8 @@ fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
                 &mut cur_dynamic_dollar,
                 &mut cur_quoted,
                 &mut subscripts,
+                parse_depth + 1,
+                &mut overflow,
             );
             continue;
         }
@@ -1990,13 +2130,14 @@ fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
             && chars.get(i + 1) == Some(&'(')
             && seg_at_command_pos(&segments)
         {
-            i = extract_arith(&chars, i + 2, &mut subscripts);
+            i = extract_arith(&chars, i + 2, &mut subscripts, parse_depth + 1, &mut overflow);
             continue;
         }
 
         // Process substitutions `<(cmd)` and `>(cmd)`.
         if !in_case_pattern && !cur_in_word && matches!(c, '<' | '>') && chars.get(i + 1) == Some(&'(') {
-            let (sub, next) = extract_command_subst(&chars, i + 2);
+            let (sub, next) =
+                extract_command_subst(&chars, i + 2, parse_depth + 1, &mut overflow);
             subscripts.push(sub);
             cur_in_word = true;
             cur_text.push_str("/dev/fd/63");
@@ -2018,7 +2159,13 @@ fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
             }
             if c == '<' && chars.get(i + 1) == Some(&'<') {
                 if chars.get(i + 2) == Some(&'<') {
-                    let (w, _, next) = lex_one_word(&chars, i + 3, &mut subscripts);
+                    let (w, _, next) = lex_one_word(
+                        &chars,
+                        i + 3,
+                        &mut subscripts,
+                        parse_depth + 1,
+                        &mut overflow,
+                    );
                     if let Some(last) = segments.last_mut() {
                         last.stdin_scripts.push(w);
                     }
@@ -2026,7 +2173,13 @@ fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
                 } else {
                     let strip_tabs = chars.get(i + 2) == Some(&'-');
                     let after_op = if strip_tabs { i + 3 } else { i + 2 };
-                    let (w, quoted, next) = lex_one_word(&chars, after_op, &mut subscripts);
+                    let (w, quoted, next) = lex_one_word(
+                        &chars,
+                        after_op,
+                        &mut subscripts,
+                        parse_depth + 1,
+                        &mut overflow,
+                    );
                     if !w.text.is_empty() {
                         pending_heredocs.push(PendingHeredoc {
                             delim: w.text,
@@ -2050,7 +2203,8 @@ fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
                     i += 1;
                 }
             }
-            let (_, _, next) = lex_one_word(&chars, i, &mut subscripts);
+            let (_, _, next) =
+                lex_one_word(&chars, i, &mut subscripts, parse_depth + 1, &mut overflow);
             i = next;
             continue;
         }
@@ -2096,7 +2250,12 @@ fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
                         body.push('\n');
                     }
                     if !hd.quoted {
-                        extract_subscripts_in_text(&body, &mut subscripts);
+                        extract_subscripts_in_text(
+                            &body,
+                            &mut subscripts,
+                            parse_depth + 1,
+                            &mut overflow,
+                        );
                     }
                     if let Some(seg) = segments.get_mut(hd.seg_idx) {
                         let dynamic_dollar = !hd.quoted && body.contains(['$', '`']);
@@ -2220,6 +2379,9 @@ fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
         i += 1;
     }
 
+    if overflow {
+        return None;
+    }
     flush_word(
         &mut cur_text,
         &mut cur_in_word,
@@ -2232,7 +2394,7 @@ fn lex_taint(command: &str) -> (Vec<TaintSegment>, Vec<String>) {
         &mut case_nesting,
         &mut in_case_pattern,
     );
-    (segments, subscripts)
+    Some((segments, subscripts))
 }
 
 fn tail_matches_prefix(tail: &[String], prefix: &[String]) -> bool {
@@ -3220,6 +3382,48 @@ mod tests {
             assert!(
                 !command_matches_untrusted_prefixes(safe, &prefixes),
                 "unexpected false taint for safe command: {safe}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_matches_untrusted_prefixes_bounds_oversized_and_deeply_nested_commands() {
+        let prefixes = vec!["gh".to_string(), "curl".to_string()];
+
+        // (a) Commands exceeding 16 KiB fail safe as tainted when prefixes are configured,
+        // while staying inert when no prefixes are configured.
+        let oversized = format!("echo {}", "a".repeat(16 * 1024));
+        assert!(oversized.len() > 16 * 1024);
+        assert!(command_matches_untrusted_prefixes(&oversized, &prefixes));
+        assert!(!command_matches_untrusted_prefixes(&oversized, &[]));
+
+        let within_cap = format!("echo {}", "a".repeat(16 * 1024 - 5));
+        assert_eq!(within_cap.len(), 16 * 1024);
+        assert!(!command_matches_untrusted_prefixes(&within_cap, &prefixes));
+
+        // Shallow nested quoted command substitutions in argument position remain non-tainted.
+        assert!(!command_matches_untrusted_prefixes(
+            r#"echo "$(echo "$(git rev-parse HEAD)")""#,
+            &prefixes
+        ));
+
+        // (b) 100-level nested `"$("$("...")")"` and `"$(echo "$(echo ...)")"` return tainted
+        // quickly without stack overflow.
+        for inner_prefix in ["\"$(", "\"$(echo "] {
+            let mut nested = String::from("echo ");
+            for _ in 0..100 {
+                nested.push_str(inner_prefix);
+            }
+            nested.push_str("echo ok");
+            for _ in 0..100 {
+                nested.push_str(")\"");
+            }
+            let started = std::time::Instant::now();
+            assert!(command_matches_untrusted_prefixes(&nested, &prefixes));
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(50),
+                "100-level nested taint scan took {elapsed:?} (>= 50ms)"
             );
         }
     }

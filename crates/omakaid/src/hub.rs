@@ -3,7 +3,6 @@
 use async_trait::async_trait;
 use omakai_core::{
     Approver, CancellationToken, Config, ModelManager, SecretOutcome, SecretRequester, SystemProfile,
-    SystemProfileSetting,
 };
 use omakai_proto::{Approval, ApprovalMode, Decision, KeepMode, SecretRequest, State, Status};
 use std::collections::BTreeMap;
@@ -150,7 +149,6 @@ impl Hub {
     }
 
     pub fn new_in(config: &Config, state_dir: &std::path::Path) -> Arc<Self> {
-        let _ = SystemProfileSetting::Auto;
         Self::new_in_opts(config, state_dir, Some(true), Some(true))
     }
 
