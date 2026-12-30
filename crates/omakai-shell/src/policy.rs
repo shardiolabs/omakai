@@ -350,6 +350,234 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+enum EnvSplitParse {
+    Parsed {
+        tokens: Vec<String>,
+        comment_stripped: String,
+    },
+    Unsafe,
+}
+
+fn is_env_split_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+}
+
+/// Parse a GNU `env -S` / `--split-string` argument:
+/// - Strips unquoted word-initial `#` comments up to the next `\n` or end of `split_arg`
+///   (never crossing into trailing argv words).
+/// - Tokenizes `split_arg` using GNU `env -S` quoting and escape rules (including unquoted `\_`
+///   argument separators and `\'` / `\\` inside single quotes).
+/// - Returns [`EnvSplitParse::Unsafe`] when `split_arg` contains GNU `env -S` `${...}` / `$`
+///   variable expansion, `\c` truncation escapes, trailing backslashes, or unclosed quotes.
+fn parse_gnu_env_split_string(split_arg: &str) -> EnvSplitParse {
+    let chars: Vec<char> = split_arg.chars().collect();
+    let mut tokens = Vec::new();
+    let mut cur_tok = String::new();
+    let mut in_tok = false;
+    let mut comment_stripped = String::new();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if is_env_split_ws(c) {
+            if in_tok {
+                tokens.push(std::mem::take(&mut cur_tok));
+                in_tok = false;
+            }
+            comment_stripped.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '#' && !in_tok {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\'' {
+            in_tok = true;
+            comment_stripped.push('\'');
+            i += 1;
+            let mut closed = false;
+            while i < chars.len() {
+                match chars[i] {
+                    '\'' => {
+                        comment_stripped.push('\'');
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    '\\' => match chars.get(i + 1) {
+                        Some(&'\'') => {
+                            cur_tok.push('\'');
+                            comment_stripped.push_str("'\\''");
+                            i += 2;
+                        }
+                        Some(&'\\') => {
+                            cur_tok.push('\\');
+                            comment_stripped.push('\\');
+                            i += 2;
+                        }
+                        Some(&nc) => {
+                            cur_tok.push('\\');
+                            cur_tok.push(nc);
+                            comment_stripped.push('\\');
+                            comment_stripped.push(nc);
+                            i += 2;
+                        }
+                        None => return EnvSplitParse::Unsafe,
+                    },
+                    ch => {
+                        cur_tok.push(ch);
+                        comment_stripped.push(ch);
+                        i += 1;
+                    }
+                }
+            }
+            if !closed {
+                return EnvSplitParse::Unsafe;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_tok = true;
+            comment_stripped.push('"');
+            i += 1;
+            let mut closed = false;
+            while i < chars.len() {
+                match chars[i] {
+                    '"' => {
+                        comment_stripped.push('"');
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    '$' => return EnvSplitParse::Unsafe,
+                    '\\' => {
+                        let Some(&nc) = chars.get(i + 1) else {
+                            return EnvSplitParse::Unsafe;
+                        };
+                        match nc {
+                            'c' => return EnvSplitParse::Unsafe,
+                            '_' => {
+                                cur_tok.push(' ');
+                                comment_stripped.push(' ');
+                            }
+                            'n' => {
+                                cur_tok.push('\n');
+                                comment_stripped.push_str("\\n");
+                            }
+                            't' => {
+                                cur_tok.push('\t');
+                                comment_stripped.push('\t');
+                            }
+                            'r' => {
+                                cur_tok.push('\r');
+                                comment_stripped.push_str("\\r");
+                            }
+                            'f' => {
+                                cur_tok.push('\x0c');
+                                comment_stripped.push_str("\\f");
+                            }
+                            'v' => {
+                                cur_tok.push('\x0b');
+                                comment_stripped.push_str("\\v");
+                            }
+                            '"' | '\\' | '$' | '`' => {
+                                cur_tok.push(nc);
+                                comment_stripped.push('\\');
+                                comment_stripped.push(nc);
+                            }
+                            other => {
+                                cur_tok.push(other);
+                                comment_stripped.push(other);
+                            }
+                        }
+                        i += 2;
+                    }
+                    '`' => {
+                        cur_tok.push('`');
+                        comment_stripped.push_str("\\`");
+                        i += 1;
+                    }
+                    ch => {
+                        cur_tok.push(ch);
+                        comment_stripped.push(ch);
+                        i += 1;
+                    }
+                }
+            }
+            if !closed {
+                return EnvSplitParse::Unsafe;
+            }
+            continue;
+        }
+        if c == '$' {
+            return EnvSplitParse::Unsafe;
+        }
+        if c == '\\' {
+            let Some(&nc) = chars.get(i + 1) else {
+                return EnvSplitParse::Unsafe;
+            };
+            match nc {
+                'c' => return EnvSplitParse::Unsafe,
+                '_' => {
+                    if in_tok {
+                        tokens.push(std::mem::take(&mut cur_tok));
+                        in_tok = false;
+                    }
+                    comment_stripped.push(' ');
+                }
+                'n' => {
+                    in_tok = true;
+                    cur_tok.push('\n');
+                    comment_stripped.push_str("\\n");
+                }
+                't' => {
+                    in_tok = true;
+                    cur_tok.push('\t');
+                    comment_stripped.push_str("\\t");
+                }
+                'r' => {
+                    in_tok = true;
+                    cur_tok.push('\r');
+                    comment_stripped.push_str("\\r");
+                }
+                'f' => {
+                    in_tok = true;
+                    cur_tok.push('\x0c');
+                    comment_stripped.push_str("\\f");
+                }
+                'v' => {
+                    in_tok = true;
+                    cur_tok.push('\x0b');
+                    comment_stripped.push_str("\\v");
+                }
+                other => {
+                    in_tok = true;
+                    cur_tok.push(other);
+                    comment_stripped.push('\\');
+                    comment_stripped.push(other);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        in_tok = true;
+        cur_tok.push(c);
+        comment_stripped.push(c);
+        i += 1;
+    }
+
+    if in_tok {
+        tokens.push(cur_tok);
+    }
+    EnvSplitParse::Parsed {
+        tokens,
+        comment_stripped,
+    }
+}
+
 /// Match a short option `target` (such as `-S` on `env` or `-c` on `su`/`flock`/`script`)
 /// inside a short option cluster where `other_value_letters` also consume the rest of the
 /// cluster when encountered earlier:
@@ -456,8 +684,8 @@ fn taint_wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
             ) || short_cluster_takes_value(flag, "upEMH")
         }
         "env" => {
-            matches!(flag, "--unset" | "--chdir" | "--argv0")
-                || short_cluster_takes_value(flag, "uCa")
+            matches!(flag, "--unset" | "--chdir" | "--argv0" | "--file")
+                || short_cluster_takes_value(flag, "uCaf")
         }
         "timeout" => {
             matches!(flag, "--kill-after" | "--signal")
@@ -566,12 +794,17 @@ fn segment_words_match_taint(
         if let Some(w) = wrapper {
             // `env -S` / `--split-string`: combine `<arg>` with any remaining argv words.
             if w == "env" && !end_of_wrapper_opts {
+                if word == "-" {
+                    end_of_wrapper_opts = true;
+                    i += 1;
+                    continue;
+                }
                 let split = if word == "--split-string" {
                     Some(None)
                 } else if let Some(attached) = word.strip_prefix("--split-string=") {
                     Some(Some(attached))
                 } else {
-                    short_target_flag(word, 'S', "uCa")
+                    short_target_flag(word, 'S', "uCaf")
                 };
                 if let Some(attached) = split {
                     let (split_arg, arg_dynamic, rest) = match attached {
@@ -587,14 +820,50 @@ fn segment_words_match_taint(
                             )
                         }
                     };
+                    if parsed_prefixes.is_empty() {
+                        return false;
+                    }
                     if arg_dynamic || rest.iter().any(|r| r.dynamic_dollar) {
                         return true;
                     }
-                    let mut combined = String::from("env ");
-                    combined.push_str(split_arg);
+                    if !rest.is_empty() {
+                        let mut rest_only = String::from("env");
+                        for r in rest {
+                            rest_only.push(' ');
+                            rest_only.push_str(&shell_single_quote(&r.text));
+                        }
+                        if taint_matches(&rest_only, parsed_prefixes, depth + 1) {
+                            return true;
+                        }
+                    }
+                    let EnvSplitParse::Parsed {
+                        tokens,
+                        comment_stripped,
+                    } = parse_gnu_env_split_string(split_arg)
+                    else {
+                        return true;
+                    };
+                    let mut split_argv = String::from("env");
+                    for tok in &tokens {
+                        split_argv.push(' ');
+                        split_argv.push_str(&shell_single_quote(tok));
+                    }
                     for r in rest {
-                        combined.push(' ');
-                        combined.push_str(&shell_single_quote(&r.text));
+                        split_argv.push(' ');
+                        split_argv.push_str(&shell_single_quote(&r.text));
+                    }
+                    if taint_matches(&split_argv, parsed_prefixes, depth + 1) {
+                        return true;
+                    }
+                    let mut combined = String::from("env ");
+                    combined.push_str(&comment_stripped);
+                    if !rest.is_empty() {
+                        combined.push('\n');
+                        combined.push_str("env");
+                        for r in rest {
+                            combined.push(' ');
+                            combined.push_str(&shell_single_quote(&r.text));
+                        }
                     }
                     return taint_matches(&combined, parsed_prefixes, depth + 1);
                 }
@@ -2748,6 +3017,8 @@ mod tests {
         assert!(!command_matches_untrusted_prefixes("cur{l,} https://example.com", &[]));
         assert!(!command_matches_untrusted_prefixes("/usr/bin/cur? https://example.com", &[]));
         assert!(!command_matches_untrusted_prefixes("eval 'curl https://example.com'", &[]));
+        assert!(!command_matches_untrusted_prefixes("env -S '${CMD}' echo hi", &[]));
+        assert!(!command_matches_untrusted_prefixes("env -S 'FOO=1\\c' echo hi", &[]));
     }
 
     #[test]
@@ -2764,6 +3035,19 @@ mod tests {
             "env --split-string 'FOO=1' curl https://example.com",
             "env --split-string='FOO=1' curl https://example.com",
             "env -S 'FOO=1' \"${cmd}\" https://example.com",
+            "env -S 'FOO=1 # comment' curl https://example.com",
+            "env -S'FOO=1 # comment' curl https://example.com",
+            "env --split-string='FOO=1 # comment' curl https://example.com",
+            "env -S \"unclosed_or_comment # foo\ncurl https://example.com\"",
+            "env -S 'FOO=1\\c' curl https://example.com",
+            "env -S 'FOO=1\\c' echo safe",
+            "env -S '${CMD} https://example.com'",
+            "env -S 'FOO=${BAR}' echo safe",
+            "env -S 'FOO=\"unclosed' curl https://example.com",
+            "env -S 'FOO=1\\_curl https://example.com'",
+            "env -S \"FOO='a\\\\'b' curl https://example.com\"",
+            "env -S 'sh -c \"echo hi # comment\\ncurl https://example.com\"'",
+            "env - curl https://example.com",
             // Dynamic `-c` / `--command=` scripts.
             "bash -c \"${cmd} x\"",
             "sh -c \"$(printf gh) issue view 1\"",
@@ -2808,6 +3092,11 @@ mod tests {
             "git log --grep='curl x'",
             "env -S 'FOO=1' git log --grep='curl x'",
             "env --split-string='FOO=1' echo curl",
+            "env -S 'FOO=1 # comment' echo safe",
+            "env -S 'FOO=1 # curl https://example.com' echo safe",
+            "env -S 'FOO=a#b' echo safe",
+            "env -S 'FOO=\\#bar' echo safe",
+            "env -S 'FOO=\\$bar' echo safe",
             "su alice -c 'git status'",
             "flock /tmp/l -c 'git status'",
             "flock /tmp/l git status",
