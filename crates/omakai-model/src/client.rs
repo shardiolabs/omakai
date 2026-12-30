@@ -71,6 +71,10 @@ pub struct OpenAiClient {
     /// refused that one: `(asked, used)`.
     effort: std::sync::Mutex<Option<(String, String)>>,
     retry: RetryPolicy,
+    /// Optional deadline covering connection, headers, and SSE wait up to the first
+    /// valid `choices` delta. Inactive (`None`) on standalone endpoints so slow local
+    /// prefill never times out; set on multi-leg fallback chains.
+    first_token_timeout: Option<Duration>,
     /// Cancelled by `ModelManager` when the model is stopped or switched away so an
     /// in-flight client fails fast instead of retrying against a stopped server.
     retry_stop: CancellationToken,
@@ -101,7 +105,11 @@ pub fn nearest_effort(error: &str, asked: &str) -> Option<String> {
 impl OpenAiClient {
     /// `base_url` ends in `/v1` (a trailing slash is fine); `model` is sent as `model`.
     pub fn new(base_url: &str, api_key: Option<String>, model: &str) -> Self {
-        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string());
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string());
         Self {
             url: format!("{}/chat/completions", base_url.trim_end_matches('/')),
             api_key: api_key.filter(|k| !k.is_empty()),
@@ -109,6 +117,7 @@ impl OpenAiClient {
             http,
             effort: std::sync::Mutex::new(None),
             retry: RetryPolicy::default(),
+            first_token_timeout: None,
             retry_stop: CancellationToken::new(),
         }
     }
@@ -116,6 +125,14 @@ impl OpenAiClient {
     /// Override the pre-stream retry policy (for example shorter delays in tests).
     pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// Enforce a pre-commitment deadline from call start until the first SSE `choices`
+    /// delta arrives. Once the first delta arrives, the stream is committed and this
+    /// deadline no longer applies.
+    pub fn with_first_token_timeout(mut self, timeout: Duration) -> Self {
+        self.first_token_timeout = Some(timeout);
         self
     }
 
@@ -157,6 +174,19 @@ impl OpenAiClient {
         }
     }
 
+    fn timeout_failure(&self, timeout: Duration) -> AttemptFailure {
+        let secs = timeout.as_secs();
+        let label = if secs > 0 {
+            format!("{secs} s")
+        } else {
+            format!("{} ms", timeout.as_millis())
+        };
+        AttemptFailure::FailoverEligible {
+            error: anyhow!("the model endpoint at {} did not send a first token within {label}", self.url),
+            auth_rejected: false,
+        }
+    }
+
     /// Send `body` and wait for a 2xx response, retrying transient HTTP statuses and
     /// pre-response transport drops within `self.retry`. Once a 2xx response is returned,
     /// streaming begins and no further retries happen.
@@ -164,15 +194,21 @@ impl OpenAiClient {
         &self,
         http: &reqwest::Client,
         body: &str,
-        has_images: bool,
-        has_audio: bool,
+        media: (bool, bool),
         started: Instant,
+        pre_token: Option<(Duration, Instant)>,
         cancel: &CancellationToken,
-    ) -> Result<reqwest::Response> {
+    ) -> std::result::Result<reqwest::Response, AttemptFailure> {
+        let (has_images, has_audio) = media;
         let mut attempt = 0usize;
         loop {
             if cancel.is_cancelled() {
-                bail!("the model call was cancelled");
+                return Err(AttemptFailure::Cancelled(anyhow!("the model call was cancelled")));
+            }
+            if let Some((timeout, deadline)) = pre_token
+                && Instant::now() >= deadline
+            {
+                return Err(self.timeout_failure(timeout));
             }
             let mut call = http
                 .post(&self.url)
@@ -181,23 +217,42 @@ impl OpenAiClient {
             if let Some(key) = &self.api_key {
                 call = call.bearer_auth(key);
             }
-            let sent = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => bail!("the model call was cancelled"),
-                res = call.body(body.to_owned()).send() => res,
+            let send_fut = call.body(body.to_owned()).send();
+            let sent = if let Some((timeout, deadline)) = pre_token {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AttemptFailure::Cancelled(anyhow!("the model call was cancelled"))),
+                    _ = tokio::time::sleep_until(deadline.into()) => return Err(self.timeout_failure(timeout)),
+                    res = send_fut => res,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AttemptFailure::Cancelled(anyhow!("the model call was cancelled"))),
+                    res = send_fut => res,
+                }
             };
 
-            let (err, retryable, retry_after, reason) = match sent {
+            let (failure, retryable, retry_after, reason) = match sent {
                 Ok(response) => {
                     let status = response.status();
                     if status.is_success() {
                         return Ok(response);
                     }
                     let retry_after = parse_retry_after(response.headers());
-                    let text = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => bail!("the model call was cancelled"),
-                        res = response.text() => res.unwrap_or_default(),
+                    let text = if let Some((timeout, deadline)) = pre_token {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(AttemptFailure::Cancelled(anyhow!("the model call was cancelled"))),
+                            _ = tokio::time::sleep_until(deadline.into()) => return Err(self.timeout_failure(timeout)),
+                            res = response.text() => res.unwrap_or_default(),
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(AttemptFailure::Cancelled(anyhow!("the model call was cancelled"))),
+                            res = response.text() => res.unwrap_or_default(),
+                        }
                     };
                     let detail = server_message(&text);
                     let err = if status.as_u16() == 400 && has_images && has_audio {
@@ -215,8 +270,10 @@ impl OpenAiClient {
                     } else {
                         anyhow!("the model endpoint returned HTTP {}: {detail}", status.as_u16())
                     };
-                    let retryable = is_transient_status(status) && !is_context_length_error(&detail);
-                    (err, retryable, retry_after, format!("HTTP {}", status.as_u16()))
+                    let context_overflow = is_context_length_error(&detail);
+                    let retryable = is_transient_status(status) && !context_overflow;
+                    let failure = classify_http_failure(status, context_overflow, err);
+                    (failure, retryable, retry_after, format!("HTTP {}", status.as_u16()))
                 }
                 Err(e) => {
                     let retryable = is_transient_transport_error(&e);
@@ -226,16 +283,29 @@ impl OpenAiClient {
                         self.url,
                         cause
                     );
-                    (err, retryable, None, cause)
+                    let failure = if e.is_builder() {
+                        AttemptFailure::PermanentRequest(err)
+                    } else {
+                        AttemptFailure::FailoverEligible { error: err, auth_rejected: false }
+                    };
+                    (failure, retryable, None, cause)
                 }
             };
 
-            if !retryable || self.retry_stop.is_cancelled() {
-                return Err(err);
+            if cancel.is_cancelled() || self.retry_stop.is_cancelled() {
+                return Err(AttemptFailure::Cancelled(failure.into_error()));
+            }
+            if !retryable {
+                return Err(failure);
             }
             let Some(delay) = self.retry.next_delay(attempt, started.elapsed(), retry_after) else {
-                return Err(err);
+                return Err(failure);
             };
+            if let Some((_, deadline)) = pre_token
+                && Instant::now() + delay >= deadline
+            {
+                return Err(failure);
+            }
             attempt += 1;
             tracing::warn!(
                 model = %self.model,
@@ -246,38 +316,85 @@ impl OpenAiClient {
                 "transient model endpoint error before stream start; retrying"
             );
             if !delay.is_zero() {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => bail!("the model call was cancelled"),
-                    _ = self.retry_stop.cancelled() => return Err(err),
-                    _ = tokio::time::sleep(delay) => {}
+                if let Some((timeout, deadline)) = pre_token {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(AttemptFailure::Cancelled(anyhow!("the model call was cancelled"))),
+                        _ = self.retry_stop.cancelled() => return Err(AttemptFailure::Cancelled(failure.into_error())),
+                        _ = tokio::time::sleep_until(deadline.into()) => return Err(self.timeout_failure(timeout)),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(AttemptFailure::Cancelled(anyhow!("the model call was cancelled"))),
+                        _ = self.retry_stop.cancelled() => return Err(AttemptFailure::Cancelled(failure.into_error())),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                 }
             }
         }
     }
 
-    async fn run(&self, request: &ChatRequest, events: mpsc::Sender<ModelEvent>, cancel: &CancellationToken) -> Result<ChatOutcome> {
-        let http = self.http.as_ref().map_err(|e| anyhow!("cannot set up the HTTP client: {e}"))?;
+    async fn run_classified(
+        &self,
+        request: &ChatRequest,
+        events: mpsc::Sender<ModelEvent>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<ChatOutcome, AttemptFailure> {
+        let http = self
+            .http
+            .as_ref()
+            .map_err(|e| AttemptFailure::PermanentRequest(anyhow!("cannot set up the HTTP client: {e}")))?;
         let started = Instant::now();
+        let pre_token = self.first_token_timeout.map(|d| (d, started + d));
         // Serialize once so every pre-stream retry transmits byte-identical JSON, preserving
         // the server's prompt cache.
         let body = self.request_body(request);
         let has_images = request.messages.iter().any(|m| !m.images.is_empty());
         let has_audio = request.messages.iter().any(|m| !m.audio.is_empty());
-        let response = self.send_with_retry(http, &body, has_images, has_audio, started, cancel).await?;
+        let response = self
+            .send_with_retry(http, &body, (has_images, has_audio), started, pre_token, cancel)
+            .await?;
 
         let mut acc = Accumulator::default();
         let mut buf: Vec<u8> = Vec::new();
         let mut stream = response.bytes_stream();
-        'read: while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| anyhow!("the model stream broke off: {}", root_cause(&e)))?;
+        'read: loop {
+            let next_chunk = if !acc.first_token
+                && let Some((timeout, deadline)) = pre_token
+            {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AttemptFailure::Cancelled(anyhow!("the model call was cancelled"))),
+                    _ = tokio::time::sleep_until(deadline.into()) => return Err(self.timeout_failure(timeout)),
+                    item = stream.next() => item,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AttemptFailure::Cancelled(anyhow!("the model call was cancelled"))),
+                    item = stream.next() => item,
+                }
+            };
+            let Some(chunk) = next_chunk else { break };
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(e) => {
+                    let err = anyhow!("the model stream broke off: {}", root_cause(&e));
+                    return Err(classify_stream_failure(err, acc.first_token, cancel, &self.retry_stop));
+                }
+            };
             buf.extend_from_slice(&chunk);
             // Lines are cut on the newline byte before decoding, so a multi-byte character
             // split across two network chunks is never decoded in halves.
             while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&line);
-                let events_out = acc.feed_line(line.trim_end_matches(['\n', '\r']))?;
+                let events_out = match acc.feed_line(line.trim_end_matches(['\n', '\r'])) {
+                    Ok(ev) => ev,
+                    Err(e) => return Err(classify_stream_failure(e, acc.first_token, cancel, &self.retry_stop)),
+                };
                 if acc.first_token && acc.ttft_ms.is_none() {
                     acc.ttft_ms = Some(started.elapsed().as_millis() as u32);
                 }
@@ -291,36 +408,349 @@ impl OpenAiClient {
         }
         if !buf.is_empty() && !acc.done {
             let line = String::from_utf8_lossy(&buf).to_string();
-            for event in acc.feed_line(line.trim_end_matches(['\n', '\r']))? {
+            let events_out = match acc.feed_line(line.trim_end_matches(['\n', '\r'])) {
+                Ok(ev) => ev,
+                Err(e) => return Err(classify_stream_failure(e, acc.first_token, cancel, &self.retry_stop)),
+            };
+            if acc.first_token && acc.ttft_ms.is_none() {
+                acc.ttft_ms = Some(started.elapsed().as_millis() as u32);
+            }
+            for event in events_out {
                 let _ = events.send(event).await;
             }
         }
+        let committed = acc.first_token;
         acc.finish(started.elapsed().as_millis() as u32)
+            .map_err(|e| classify_stream_failure(e, committed, cancel, &self.retry_stop))
     }
-}
 
-#[async_trait]
-impl ModelClient for OpenAiClient {
-    async fn chat(&self, mut request: ChatRequest, events: mpsc::Sender<ModelEvent>, cancel: CancellationToken) -> Result<ChatOutcome> {
+    pub(crate) async fn attempt_chat(
+        &self,
+        mut request: ChatRequest,
+        events: mpsc::Sender<ModelEvent>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<ChatOutcome, AttemptFailure> {
         self.adapt(&mut request);
         let attempt = async {
-            let first = self.run(&request, events.clone(), &cancel).await;
+            let first = self.run_classified(&request, events.clone(), cancel).await;
             // A model whose chat template does not know the thinking level refuses the call
             // before writing anything, and says which levels it takes: use the nearest one,
             // for this call and every later one, so the prompt it has read stays the same.
-            let (Err(e), Some(asked)) = (&first, request.reasoning_effort.clone()) else { return first };
-            let Some(level) = nearest_effort(&format!("{e:#}"), &asked) else { return first };
+            let (Err(failure), Some(asked)) = (&first, request.reasoning_effort.clone()) else {
+                return first;
+            };
+            if matches!(failure, AttemptFailure::Cancelled(_) | AttemptFailure::CommittedStream(_)) {
+                return first;
+            }
+            let Some(level) = nearest_effort(&format!("{:#}", failure.error()), &asked) else {
+                return first;
+            };
             tracing::info!(model = %self.model, asked = %asked, using = %level, "the model does not take this thinking level; using the nearest it supports");
             *self.effort.lock().unwrap_or_else(|p| p.into_inner()) = Some((asked, level.clone()));
             request.reasoning_effort = Some(level);
-            self.run(&request, events, &cancel).await
+            self.run_classified(&request, events, cancel).await
         };
         tokio::select! {
             biased;
             // Dropping the call drops the response, which closes the connection: the server
             // stops generating.
-            _ = cancel.cancelled() => bail!("the model call was cancelled"),
+            _ = cancel.cancelled() => Err(AttemptFailure::Cancelled(anyhow!("the model call was cancelled"))),
             out = attempt => out,
+        }
+    }
+}
+
+#[async_trait]
+impl ModelClient for OpenAiClient {
+    async fn chat(&self, request: ChatRequest, events: mpsc::Sender<ModelEvent>, cancel: CancellationToken) -> Result<ChatOutcome> {
+        self.attempt_chat(request, events, &cancel).await.map_err(AttemptFailure::into_error)
+    }
+}
+
+/// Default cooldown applied to a failed leg in [`FallbackClient`].
+pub const DEFAULT_FALLBACK_COOLDOWN: Duration = Duration::from_secs(60);
+
+pub(crate) enum AttemptFailure {
+    Cancelled(anyhow::Error),
+    PermanentRequest(anyhow::Error),
+    CommittedStream(anyhow::Error),
+    FailoverEligible {
+        error: anyhow::Error,
+        auth_rejected: bool,
+    },
+}
+
+impl AttemptFailure {
+    fn error(&self) -> &anyhow::Error {
+        match self {
+            Self::Cancelled(e)
+            | Self::PermanentRequest(e)
+            | Self::CommittedStream(e)
+            | Self::FailoverEligible { error: e, .. } => e,
+        }
+    }
+
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Cancelled(e)
+            | Self::PermanentRequest(e)
+            | Self::CommittedStream(e)
+            | Self::FailoverEligible { error: e, .. } => e,
+        }
+    }
+}
+
+fn classify_http_failure(status: reqwest::StatusCode, context_overflow: bool, err: anyhow::Error) -> AttemptFailure {
+    if context_overflow {
+        return AttemptFailure::PermanentRequest(err);
+    }
+    match status.as_u16() {
+        401 | 403 => AttemptFailure::FailoverEligible { error: err, auth_rejected: true },
+        402 | 404 | 408 | 429 | 500 | 502 | 503 | 504 => {
+            AttemptFailure::FailoverEligible { error: err, auth_rejected: false }
+        }
+        s if (300..400).contains(&s) => {
+            AttemptFailure::FailoverEligible { error: err, auth_rejected: false }
+        }
+        _ => AttemptFailure::PermanentRequest(err),
+    }
+}
+
+fn classify_stream_failure(
+    err: anyhow::Error,
+    committed: bool,
+    cancel: &CancellationToken,
+    retry_stop: &CancellationToken,
+) -> AttemptFailure {
+    if cancel.is_cancelled() || retry_stop.is_cancelled() {
+        return AttemptFailure::Cancelled(err);
+    }
+    if committed {
+        return AttemptFailure::CommittedStream(err);
+    }
+    if is_context_length_error(&format!("{err:#}")) {
+        return AttemptFailure::PermanentRequest(err);
+    }
+    AttemptFailure::FailoverEligible { error: err, auth_rejected: false }
+}
+
+/// One leg in an ordered [`FallbackClient`] chain.
+pub struct FallbackLeg {
+    pub name: String,
+    pub context_tokens: u32,
+    pub client: OpenAiClient,
+}
+
+#[derive(Default)]
+struct LegHealth {
+    cooled_until: Option<Instant>,
+    key_rejected: bool,
+}
+
+struct FallbackState {
+    legs: Vec<LegHealth>,
+    sticky_leg: usize,
+}
+
+/// Ordered multi-endpoint client that fails over strictly before any SSE `choices`
+/// delta commits the stream.
+pub struct FallbackClient {
+    legs: Vec<FallbackLeg>,
+    cooldown: Duration,
+    state: std::sync::Mutex<FallbackState>,
+}
+
+impl FallbackClient {
+    pub fn new(legs: Vec<FallbackLeg>) -> Self {
+        let count = legs.len();
+        Self {
+            legs,
+            cooldown: DEFAULT_FALLBACK_COOLDOWN,
+            state: std::sync::Mutex::new(FallbackState {
+                legs: (0..count).map(|_| LegHealth::default()).collect(),
+                sticky_leg: 0,
+            }),
+        }
+    }
+
+    /// Override the per-leg cooldown duration (used in tests).
+    pub fn with_cooldown(mut self, cooldown: Duration) -> Self {
+        self.cooldown = cooldown;
+        self
+    }
+
+    /// Names of legs whose credentials were most recently rejected with HTTP 401/403.
+    pub fn key_rejected_legs(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.legs
+            .iter()
+            .zip(state.legs.iter())
+            .filter(|(_, h)| h.key_rejected)
+            .map(|(leg, _)| leg.name.clone())
+            .collect()
+    }
+
+    fn candidate_order(&self, now: Instant, continuing_turn: bool) -> Vec<usize> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        for health in &mut state.legs {
+            if health.cooled_until.is_some_and(|until| now >= until) {
+                health.cooled_until = None;
+            }
+        }
+        let n = self.legs.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if !continuing_turn && state.legs[0].cooled_until.is_none() {
+            state.sticky_leg = 0;
+        }
+        let mut order = Vec::with_capacity(n);
+        let sticky = state.sticky_leg;
+        if sticky < n && state.legs[sticky].cooled_until.is_none() {
+            order.push(sticky);
+        }
+        for idx in 0..n {
+            if idx != sticky && state.legs[idx].cooled_until.is_none() {
+                order.push(idx);
+            }
+        }
+        // If every leg is currently cooling down, try them in configured order rather than
+        // failing without attempting a network call.
+        if order.is_empty() {
+            order.extend(0..n);
+        }
+        order
+    }
+
+    fn record_success(&self, idx: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(health) = state.legs.get_mut(idx) {
+            health.cooled_until = None;
+            health.key_rejected = false;
+        }
+        state.sticky_leg = idx;
+    }
+
+    fn record_failover_failure(&self, idx: usize, now: Instant, auth_rejected: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(health) = state.legs.get_mut(idx) {
+            if !self.cooldown.is_zero() {
+                health.cooled_until = Some(now + self.cooldown);
+            }
+            if auth_rejected {
+                health.key_rejected = true;
+            }
+        }
+    }
+}
+
+fn estimate_request_tokens(request: &ChatRequest) -> u32 {
+    let mut bytes = 0usize;
+    for msg in &request.messages {
+        bytes = bytes
+            .saturating_add(32)
+            .saturating_add(msg.content.len())
+            .saturating_add(msg.images.len().saturating_mul(3072))
+            .saturating_add(
+                msg.audio
+                    .iter()
+                    .map(|a| (a.data_base64.len() / 24).max(2048))
+                    .sum::<usize>(),
+            )
+            .saturating_add(
+                msg.tool_calls
+                    .iter()
+                    .map(|c| 48 + c.id.len() + c.name.len() + c.arguments.len())
+                    .sum::<usize>(),
+            )
+            .saturating_add(msg.tool_call_id.as_ref().map_or(0, |id| id.len() + 16));
+    }
+    for tool in &request.tools {
+        bytes = bytes
+            .saturating_add(32)
+            .saturating_add(tool.name.len())
+            .saturating_add(tool.description.len())
+            .saturating_add(tool.parameters.to_string().len());
+    }
+    u32::try_from(bytes.div_ceil(4)).unwrap_or(u32::MAX)
+}
+
+#[async_trait]
+impl ModelClient for FallbackClient {
+    async fn chat(&self, request: ChatRequest, events: mpsc::Sender<ModelEvent>, cancel: CancellationToken) -> Result<ChatOutcome> {
+        if self.legs.is_empty() {
+            bail!("no model endpoints are configured in the fallback chain");
+        }
+        let continuing_turn = request.messages.last().is_some_and(|m| m.role == Role::Tool);
+        let order = self.candidate_order(Instant::now(), continuing_turn);
+        let estimated_tokens = estimate_request_tokens(&request);
+        let mut last_error: Option<anyhow::Error> = None;
+        let mut skipped_context: Vec<String> = Vec::new();
+
+        for idx in order {
+            if cancel.is_cancelled() {
+                bail!("the model call was cancelled");
+            }
+            let leg = &self.legs[idx];
+            if idx > 0 && leg.context_tokens > 0 && estimated_tokens > leg.context_tokens {
+                tracing::warn!(
+                    fallback = %leg.name,
+                    estimated_tokens,
+                    fallback_context_tokens = leg.context_tokens,
+                    "skipping fallback endpoint whose context_tokens is smaller than the estimated prompt footprint"
+                );
+                skipped_context.push(format!("{} ({} tokens < ~{estimated_tokens})", leg.name, leg.context_tokens));
+                continue;
+            }
+
+            match leg.client.attempt_chat(request.clone(), events.clone(), &cancel).await {
+                Ok(outcome) => {
+                    self.record_success(idx);
+                    if idx > 0 {
+                        tracing::warn!(
+                            primary = %self.legs[0].name,
+                            fallback = %leg.name,
+                            "model call served via fallback endpoint"
+                        );
+                    }
+                    return Ok(outcome);
+                }
+                Err(AttemptFailure::Cancelled(err))
+                | Err(AttemptFailure::PermanentRequest(err))
+                | Err(AttemptFailure::CommittedStream(err)) => {
+                    return Err(err);
+                }
+                Err(AttemptFailure::FailoverEligible { error, auth_rejected }) => {
+                    self.record_failover_failure(idx, Instant::now(), auth_rejected);
+                    if auth_rejected {
+                        tracing::error!(
+                            endpoint = %leg.name,
+                            key_rejected = true,
+                            "model endpoint rejected its API key (HTTP 401/403); marking key_rejected and failing over if a fallback leg is available"
+                        );
+                    } else {
+                        tracing::warn!(
+                            endpoint = %leg.name,
+                            reason = %format!("{error:#}"),
+                            "model endpoint unavailable before first token; trying next fallback leg if available"
+                        );
+                    }
+                    last_error = Some(error);
+                }
+            }
+        }
+
+        match (last_error, skipped_context.is_empty()) {
+            (Some(err), true) => Err(err),
+            (Some(err), false) => Err(anyhow!(
+                "{err:#} (skipped undersized fallback endpoints: {})",
+                skipped_context.join(", ")
+            )),
+            (None, false) => bail!(
+                "no fallback endpoint had enough context window for this conversation (skipped: {})",
+                skipped_context.join(", ")
+            ),
+            (None, true) => bail!("no model endpoint was available to serve the request"),
         }
     }
 }
@@ -508,7 +938,12 @@ impl Accumulator {
         let Some(delta) = choice.get("delta") else {
             return Ok(events);
         };
-        if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(r) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             self.first_token = true;
             events.push(ModelEvent::ReasoningDelta(r.to_string()));
         }

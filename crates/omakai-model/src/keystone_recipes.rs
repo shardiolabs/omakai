@@ -40,11 +40,14 @@ impl KeystoneRecipes {
             FALLBACK_CONTEXT
         });
         Serving {
+            name: recipe.name.clone(),
             base_url: self.config.keystone.base_url.clone(),
             key: self.config.keystone.api_key_file.clone().map_or(KeySource::None, KeySource::File),
             model: recipe.name.clone(),
             context_tokens,
             location: "local".into(),
+            fallbacks: Vec::new(),
+            first_token_timeout_secs: None,
         }
     }
 

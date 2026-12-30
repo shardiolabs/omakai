@@ -252,6 +252,33 @@ Keys are never written into `endpoints.toml` or `config.toml` and never sent ove
 
 Omakai does not start an endpoint's server, so it asks whether it is there: when the daemon starts, and every 20 seconds after. While the server does not answer, the status says no model is running instead of ready, and a local model that is up is used in its place. When the server is back, Omakai takes it up again by itself.
 
+### Endpoint fallbacks
+
+An endpoint in `config.toml` (or `endpoints.toml`) can name up to three ordered fallback sibling endpoints in `fallbacks`:
+
+```toml
+[[model.endpoints]]
+name = "primary"
+base_url = "https://api.primary.example/v1"
+model = "model-a"
+api_key_file = "~/.config/omakai/keys/primary.key"
+context_tokens = 131072
+fallbacks = ["backup"]
+allow_cross_origin_fallback = true
+first_token_timeout_secs = 45
+
+[[model.endpoints]]
+name = "backup"
+base_url = "https://api.backup.example/v1"
+model = "model-b"
+api_key_file = "~/.config/omakai/keys/backup.key"
+context_tokens = 131072
+```
+
+- **Explicit cross-host consent.** When a fallback endpoint uses a different scheme, host, or port than the primary (for example failing over from a local server to a remote provider), `allow_cross_origin_fallback = true` is required on the primary entry so conversation history never leaves a host silently.
+- **Pre-first-token failover only.** Omakai fails over only before the first generated delta (text, reasoning, or tool-call fragment) arrives: on connection errors, `first_token_timeout_secs` expiry (default 45 seconds when `fallbacks` is non-empty; inactive on single endpoints), or HTTP `401`, `402`, `403`, `404`, `408`, `429`, `500`, `502`, `503`, and `504`. Once any token delta arrives, or on cancellation or permanent request errors (`400`, `413`, `422`, context-length errors), Omakai never replays the call on another endpoint.
+- **Cooldown, turn stickiness, and strict keys.** A failed leg cools down for 60 seconds while active multi-step tool turns stay sticky on the working fallback leg to preserve prompt-cache hits, probing the primary again after the cooldown expires. Every leg resolves its own configured key strictly (missing key files or empty environment variables fail closed rather than sending unauthenticated requests), HTTP redirects are disabled, and fallback legs whose `context_tokens` is smaller than the estimated prompt are skipped. Auto-approval decisions (`[approvals.decision]`) never fail over across models.
+
 ## Sleeping and waking
 
 A local model holds a lot of memory. By default Omakai lets it sleep:

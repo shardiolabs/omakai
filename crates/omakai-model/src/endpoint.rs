@@ -3,7 +3,7 @@
 //! from `endpoints.toml` (written by `omakai model endpoint add`), and from the older
 //! `[model.endpoint]` and `[cloud]` sections. None exists unless the user adds one.
 
-use crate::provider::{KeySource, Provider, Serving, Up};
+use crate::provider::{FallbackTarget, KeySource, Provider, Serving, Up};
 use crate::recipe::Dirs;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -72,6 +72,7 @@ impl Endpoints {
                 api_key_env: old.api_key_env.clone(),
                 api_key_file: None,
                 context_tokens: old.context_tokens,
+                ..Default::default()
             };
             all.push(Known { entry, cloud: false });
         }
@@ -84,6 +85,7 @@ impl Endpoints {
                 api_key_env: cloud.api_key_env.clone(),
                 api_key_file: None,
                 context_tokens: cloud.context_tokens,
+                ..Default::default()
             };
             all.push(Known { entry, cloud: true });
         } else if model.provider == "cloud" {
@@ -95,10 +97,6 @@ impl Endpoints {
         all.retain(|k| !k.entry.name.is_empty() && seen.insert(k.entry.name.clone()));
         all.sort_by(|a, b| a.entry.name.cmp(&b.entry.name));
         all
-    }
-
-    fn find(&self, name: &str) -> Result<Known> {
-        self.known().into_iter().find(|k| k.entry.name == name).ok_or_else(|| anyhow!("There is no endpoint named `{name}`."))
     }
 
     /// Read `endpoints.toml`, failing on syntax errors so `add`/`remove` never wipe a broken file.
@@ -181,9 +179,15 @@ impl Endpoints {
         if entry.context_tokens == 0 {
             bail!("The context size must be more than 0 tokens.");
         }
-        if self.known().iter().any(|k| k.entry.name == name) {
+        if entry.first_token_timeout_secs == Some(0) {
+            bail!("first_token_timeout_secs must be greater than 0 seconds.");
+        }
+        let known = self.known();
+        if known.iter().any(|k| k.entry.name == name) {
             bail!("An endpoint named {name} already exists. Remove it first with `omakai model endpoint remove {name}`, or pick another name.");
         }
+        let candidate = Known { entry: entry.clone(), cloud: false };
+        let _ = resolve_fallbacks(&candidate, &known)?;
         let mut added = self.added_strict()?;
         added.push(entry);
         self.write(added)
@@ -240,20 +244,118 @@ fn location(base_url: &str) -> &'static str {
     if local { "local" } else { "cloud" }
 }
 
-fn reach(known: &Known) -> Serving {
-    let e = &known.entry;
-    let key = match (&e.api_key_file, e.api_key_env.is_empty()) {
+/// Maximum number of fallback endpoints one endpoint entry may chain.
+pub(crate) const MAX_FALLBACKS: usize = 3;
+
+fn canonical_origin(base_url: &str) -> Option<(String, String, u16)> {
+    let url = reqwest::Url::parse(base_url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    Some((url.scheme().to_ascii_lowercase(), host, port))
+}
+
+fn key_source(e: &EndpointEntry) -> KeySource {
+    match (&e.api_key_file, e.api_key_env.is_empty()) {
         (Some(file), _) => KeySource::File(file.clone()),
         (None, false) => KeySource::Env(e.api_key_env.clone()),
         (None, true) => KeySource::None,
-    };
+    }
+}
+
+fn resolve_fallbacks(primary: &Known, all: &[Known]) -> Result<Vec<FallbackTarget>> {
+    let entry = &primary.entry;
+    if entry.first_token_timeout_secs == Some(0) {
+        bail!(
+            "Endpoint `{}` sets `first_token_timeout_secs = 0`; use a value of at least 1 second.",
+            entry.name
+        );
+    }
+    if entry.fallbacks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let primary_origin = canonical_origin(&entry.base_url).ok_or_else(|| {
+        anyhow!("Endpoint `{}` has an invalid base_url `{}`.", entry.name, entry.base_url)
+    })?;
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(entry.name.clone());
+    let mut targets = Vec::new();
+    for raw_name in &entry.fallbacks {
+        let fb_name = raw_name.trim();
+        if fb_name.is_empty() {
+            bail!("Endpoint `{}` lists an empty fallback endpoint name.", entry.name);
+        }
+        if !seen.insert(fb_name.to_string()) {
+            tracing::warn!(
+                endpoint = %entry.name,
+                fallback = %fb_name,
+                "skipping duplicate or self-referential fallback endpoint"
+            );
+            continue;
+        }
+        if targets.len() >= MAX_FALLBACKS {
+            bail!(
+                "Endpoint `{}` configures more than {MAX_FALLBACKS} fallbacks.",
+                entry.name
+            );
+        }
+        let fb = all
+            .iter()
+            .find(|k| k.entry.name == fb_name)
+            .ok_or_else(|| anyhow!("Endpoint `{}` names unknown fallback endpoint `{fb_name}`.", entry.name))?;
+        let fb_origin = canonical_origin(&fb.entry.base_url).ok_or_else(|| {
+            anyhow!("Fallback endpoint `{fb_name}` has an invalid base_url `{}`.", fb.entry.base_url)
+        })?;
+        if fb_origin != primary_origin && !entry.allow_cross_origin_fallback {
+            bail!(
+                "Endpoint `{}` configures cross-origin fallback `{fb_name}` ({}), which sends conversation history to another host. Set `allow_cross_origin_fallback = true` on `{}` to allow this.",
+                entry.name,
+                fb.entry.base_url,
+                entry.name
+            );
+        }
+        targets.push(FallbackTarget {
+            name: fb.entry.name.clone(),
+            base_url: fb.entry.base_url.clone(),
+            key: key_source(&fb.entry),
+            model: fb.entry.model.clone(),
+            context_tokens: fb.entry.context_tokens,
+        });
+    }
+    Ok(targets)
+}
+
+fn reach(known: &Known, fallbacks: Vec<FallbackTarget>) -> Serving {
+    let e = &known.entry;
+    let key = key_source(e);
     let location = if known.cloud { "cloud" } else { location(&e.base_url) };
-    Serving { base_url: e.base_url.clone(), key, model: e.model.clone(), context_tokens: e.context_tokens, location: location.into() }
+    let first_token_timeout_secs = if fallbacks.is_empty() {
+        None
+    } else {
+        Some(e.first_token_timeout_secs.unwrap_or(45))
+    };
+    Serving {
+        name: e.name.clone(),
+        base_url: e.base_url.clone(),
+        key,
+        model: e.model.clone(),
+        context_tokens: e.context_tokens,
+        location: location.into(),
+        fallbacks,
+        first_token_timeout_secs,
+    }
 }
 
 /// How long an endpoint gets to answer before it counts as not there. Short: the status
 /// of the daemon waits on it.
 const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn url_answers(client: &reqwest::Client, base_url: &str) -> bool {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    client.get(url).send().await.is_ok()
+}
 
 #[async_trait]
 impl Provider for Endpoints {
@@ -266,11 +368,12 @@ impl Provider for Endpoints {
     }
 
     async fn list(&self) -> Vec<RecipeInfo> {
-        self.known()
-            .iter()
+        let all = self.known();
+        all.iter()
             .map(|k| {
-                let serving = reach(k);
-                let what = if serving.location == "cloud" { "Model off this machine" } else { "OpenAI-compatible server" };
+                let loc = if k.cloud { "cloud" } else { location(&k.entry.base_url) };
+                let what = if loc == "cloud" { "Model off this machine" } else { "OpenAI-compatible server" };
+                let needs_setup = resolve_fallbacks(k, &all).err().map(|e| format!("{e:#}"));
                 RecipeInfo {
                     name: k.entry.name.clone(),
                     description: format!("{what} at {} ({})", k.entry.base_url, k.entry.model),
@@ -280,7 +383,7 @@ impl Provider for Endpoints {
                     provider: self.id().into(),
                     recommended: false,
                     optional: false,
-                    needs_setup: None,
+                    needs_setup,
                     ..Default::default()
                 }
             })
@@ -292,20 +395,45 @@ impl Provider for Endpoints {
     }
 
     async fn serving(&self, name: &str) -> Result<Serving> {
-        Ok(reach(&self.find(name)?))
+        let all = self.known();
+        let known = all
+            .iter()
+            .find(|k| k.entry.name == name)
+            .ok_or_else(|| anyhow!("There is no endpoint named `{name}`."))?;
+        let fallbacks = resolve_fallbacks(known, &all)?;
+        Ok(reach(known, fallbacks))
     }
 
     /// Any answer at all counts, also a refusal for want of a key: the server is there.
-    /// Only no connection, or none in time, means it is not.
+    /// When fallbacks are configured and valid, an answering fallback keeps the endpoint
+    /// usable while the primary is unreachable.
     async fn answers(&self, name: &str) -> bool {
-        let Ok(known) = self.find(name) else { return false };
-        let url = format!("{}/models", known.entry.base_url.trim_end_matches('/'));
-        let Ok(client) = reqwest::Client::builder().timeout(ANSWER_TIMEOUT).build() else { return false };
-        client.get(url).send().await.is_ok()
+        let all = self.known();
+        let Some(known) = all.iter().find(|k| k.entry.name == name) else { return false };
+        let Ok(client) = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(ANSWER_TIMEOUT)
+            .build()
+        else {
+            return false;
+        };
+        if url_answers(&client, &known.entry.base_url).await {
+            return true;
+        }
+        let Ok(fallbacks) = resolve_fallbacks(known, &all) else {
+            return false;
+        };
+        for fb in &fallbacks {
+            if url_answers(&client, &fb.base_url).await {
+                return true;
+            }
+        }
+        false
     }
 
     async fn prepare(&self, name: &str, _agreed: &omakai_core::Agreement, _progress: &mpsc::Sender<SwitchProgress>) -> Result<()> {
-        self.find(name).map(|_| ())
+        let _ = self.serving(name).await?;
+        Ok(())
     }
 
     async fn start(&self, name: &str, _progress: &mpsc::Sender<SwitchProgress>) -> Result<Serving> {
@@ -346,6 +474,7 @@ mod tests {
             api_key_env: String::new(),
             api_key_file: None,
             context_tokens: 4096,
+            ..Default::default()
         };
         assert!(eps.add(bad.clone()).is_err());
         bad.base_url = "http://127.0.0.1:8080/v1".into();
@@ -370,6 +499,7 @@ mod tests {
             api_key_env: String::new(),
             api_key_file: None,
             context_tokens: 4096,
+            ..Default::default()
         };
         assert!(eps.add(second).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "not = [valid toml");

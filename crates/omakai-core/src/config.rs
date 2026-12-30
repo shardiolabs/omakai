@@ -154,11 +154,30 @@ pub struct EndpointEntry {
     /// File holding the key: the bare key, or JSON with an `api_key` field.
     pub api_key_file: Option<PathBuf>,
     pub context_tokens: u32,
+    /// Ordered sibling endpoint names tried before the first streamed token when this endpoint fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<String>,
+    /// Required when any fallback endpoint uses a different origin (`scheme://host[:port]`) than `base_url`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_cross_origin_fallback: bool,
+    /// Pre-first-token deadline in seconds, used only when `fallbacks` is non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token_timeout_secs: Option<u64>,
 }
 
 impl Default for EndpointEntry {
     fn default() -> Self {
-        Self { name: String::new(), base_url: String::new(), model: String::new(), api_key_env: String::new(), api_key_file: None, context_tokens: 32768 }
+        Self {
+            name: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            api_key_env: String::new(),
+            api_key_file: None,
+            context_tokens: 32768,
+            fallbacks: Vec::new(),
+            allow_cross_origin_fallback: false,
+            first_token_timeout_secs: None,
+        }
     }
 }
 

@@ -35,6 +35,9 @@ base_url = "http://127.0.0.1:8080/v1"
 model = "qwen"
 api_key_env = "DESK_API_KEY"   # or api_key_file = "/path/to/key"
 context_tokens = 32768
+# fallbacks = ["backup"]       # ordered sibling endpoint names (up to 3); newer keys below require current omakaid because config rejects unknown fields
+# allow_cross_origin_fallback = false  # set true when a fallback uses a different host/origin than base_url
+# first_token_timeout_secs = 45        # pre-first-token deadline in seconds (active only when fallbacks is non-empty)
 
 [keystone]
 binary = "keystone"            # a path, or a name looked for on PATH and in ~/.local/bin

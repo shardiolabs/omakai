@@ -249,7 +249,16 @@ impl OmarchyModels {
         let key_file = contract::key_file();
         let key = if key_file.is_file() { KeySource::File(key_file) } else { KeySource::None };
         let served = served_model(&base_url, key.read().ok().flatten()).await.unwrap_or_else(|| model.recipe.clone());
-        Ok(Serving { base_url, key, model: served, context_tokens, location: "local".into() })
+        Ok(Serving {
+            name: model.recipe.clone(),
+            base_url,
+            key,
+            model: served,
+            context_tokens,
+            location: "local".into(),
+            fallbacks: Vec::new(),
+            first_token_timeout_secs: None,
+        })
     }
 
     /// The catalog's text recipes; empty when the listing cannot be read.

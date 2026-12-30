@@ -572,3 +572,75 @@ async fn the_old_cloud_section_is_listed_only_when_enabled() {
     w.config.model.provider = "ollama".into();
     assert_eq!(w.manager().await.active().await.unwrap().recipe, FAST);
 }
+
+#[tokio::test]
+async fn endpoint_fallbacks_enforce_cross_origin_consent_strict_keys_and_keep_active_when_primary_down() {
+    let backup = serve(vec![
+        calls_the_tool(),
+        Resp::json(200, r#"{"object":"list","data":[{"id":"backup-model"}]}"#),
+        calls_the_tool(),
+    ])
+    .await;
+
+    // 1. Cross-origin fallback (different port) without `allow_cross_origin_fallback = true` is refused.
+    let mut w = world(DEAD, DEAD);
+    w.ks.set_deployments(&[(FAST, "stopped", 0, 32768)]);
+    let mut primary = w.endpoint("primary", DEAD);
+    primary.context_tokens = 32768;
+    primary.fallbacks = vec!["backup".into()];
+    let mut backup_entry = w.endpoint("backup", &backup.url);
+    backup_entry.context_tokens = 32768;
+    w.config.model.endpoints = vec![primary.clone(), backup_entry.clone()];
+
+    let m = w.manager().await;
+    let listed = m.list().await.unwrap();
+    let row = listed.iter().find(|r| r.name == "primary").unwrap();
+    assert!(
+        row.needs_setup.as_deref().unwrap().contains("allow_cross_origin_fallback = true"),
+        "{row:?}"
+    );
+    let err = format!("{:#}", switch(&m, "primary").await.0.unwrap_err());
+    assert!(err.contains("allow_cross_origin_fallback = true"), "{err}");
+
+    // 2. With opt-in, a missing key on a fallback leg fails closed (never sends an unauthenticated request).
+    primary.allow_cross_origin_fallback = true;
+    backup_entry.api_key_env = "OMAKAI_TEST_MISSING_FALLBACK_KEY_A2".into();
+    w.config.model.endpoints = vec![primary.clone(), backup_entry.clone()];
+    let m = w.manager().await;
+    let err = format!("{:#}", switch(&m, "primary").await.0.unwrap_err());
+    assert!(err.contains("OMAKAI_TEST_MISSING_FALLBACK_KEY_A2"), "{err}");
+
+    // 3. With valid key files, an unreachable primary stays active via its answering fallback and sends the fallback's key + model.
+    let p_key = w.tmp.path().join("primary.key");
+    let b_key = w.tmp.path().join("backup.key");
+    std::fs::write(&p_key, "sk-primary\n").unwrap();
+    std::fs::write(&b_key, "sk-backup\n").unwrap();
+    primary.api_key_file = Some(p_key);
+    primary.first_token_timeout_secs = Some(2);
+    backup_entry.api_key_env.clear();
+    backup_entry.api_key_file = Some(b_key);
+    w.config.model.endpoints = vec![primary, backup_entry];
+
+    let m = w.manager().await;
+    let active = switch(&m, "primary").await.0.unwrap();
+    assert_eq!(active.recipe, "primary");
+
+    // Restarted daemon probes `/models` on primary (DEAD), falls back to backup's `/models`, and adopts `primary`.
+    let again = w.manager().await;
+    assert_eq!(again.active().await.unwrap().recipe, "primary");
+
+    let (tx, _rx) = mpsc::channel(8);
+    let req = omakai_core::ChatRequest {
+        messages: vec![omakai_core::Message::user("hello")],
+        tools: vec![],
+        max_tokens: Some(64),
+        temperature: None,
+        reasoning_effort: None,
+    };
+    let out = again.client().await.unwrap().chat(req, tx, omakai_core::CancellationToken::new()).await.unwrap();
+    assert_eq!(out.message.tool_calls[0].name, "ping");
+    let last_head = backup.headers.lock().unwrap().last().unwrap().clone();
+    let last_body: serde_json::Value = serde_json::from_str(backup.requests.lock().unwrap().last().unwrap()).unwrap();
+    assert!(last_head.contains("authorization: bearer sk-backup"), "{last_head}");
+    assert_eq!(last_body["model"], "backup-model");
+}

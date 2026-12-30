@@ -2,7 +2,7 @@
 //! them, and the client for the active one.
 
 use crate::keystone_recipes::KeystoneRecipes;
-use crate::client::OpenAiClient;
+use crate::client::{FallbackClient, FallbackLeg, OpenAiClient, RetryPolicy};
 use crate::endpoint::{Endpoints, legacy_name};
 use crate::omarchy::OmarchyModels;
 use crate::provider::{Provider, Serving, is_not_installed, say};
@@ -325,9 +325,43 @@ impl Manager {
     }
 
     fn build_client(serving: &Serving, retry_stop: CancellationToken) -> Result<Arc<dyn ModelClient>> {
-        Ok(Arc::new(
-            OpenAiClient::new(&serving.base_url, serving.key.read()?, &serving.model).with_retry_stop(retry_stop),
-        ))
+        if serving.fallbacks.is_empty() {
+            return Ok(Arc::new(
+                OpenAiClient::new(&serving.base_url, serving.key.read()?, &serving.model).with_retry_stop(retry_stop),
+            ));
+        }
+        let ttft_timeout = Duration::from_secs(serving.first_token_timeout_secs.unwrap_or(45).max(1));
+        let fast_retry = RetryPolicy {
+            max_retries: 1,
+            initial_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(1),
+            total_budget: Duration::from_secs(3),
+        };
+        let mut legs = Vec::with_capacity(1 + serving.fallbacks.len());
+        legs.push(FallbackLeg {
+            name: serving.name.clone(),
+            context_tokens: serving.context_tokens,
+            client: OpenAiClient::new(&serving.base_url, serving.key.read_strict()?, &serving.model)
+                .with_retry_policy(fast_retry)
+                .with_first_token_timeout(ttft_timeout)
+                .with_retry_stop(retry_stop.clone()),
+        });
+        let total_fallbacks = serving.fallbacks.len();
+        for (idx, fb) in serving.fallbacks.iter().enumerate() {
+            let is_last = idx + 1 == total_fallbacks;
+            let mut client = OpenAiClient::new(&fb.base_url, fb.key.read_strict()?, &fb.model)
+                .with_first_token_timeout(ttft_timeout)
+                .with_retry_stop(retry_stop.clone());
+            if !is_last {
+                client = client.with_retry_policy(fast_retry);
+            }
+            legs.push(FallbackLeg {
+                name: fb.name.clone(),
+                context_tokens: fb.context_tokens,
+                client,
+            });
+        }
+        Ok(Arc::new(FallbackClient::new(legs)))
     }
 
     /// One chat call with a single tool; the model must call it.
@@ -417,7 +451,10 @@ impl ModelManager for Manager {
             .map(|(choice, info)| {
                 let is_active = active.as_ref().is_some_and(|a| a.provider == choice.provider && a.name == choice.name);
                 // A model that is serving waits for nothing, whatever a slow answer suggested.
-                let needs_setup = waits_for[choice.provider].clone().filter(|_| !is_active);
+                let needs_setup = waits_for[choice.provider]
+                    .clone()
+                    .or_else(|| info.needs_setup.clone())
+                    .filter(|_| !is_active);
                 RecipeInfo { active: is_active, needs_setup, ..info }
             })
             .collect();
