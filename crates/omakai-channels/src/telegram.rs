@@ -19,6 +19,32 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// Strip ASCII/Unicode control characters, zero-width marks, and bidi overrides/isolates
+/// from an inline button label so `(host)` suffixes cannot be visually disguised.
+pub(crate) fn strip_label_spoofing_chars(label: &str) -> String {
+    let cleaned: String = label
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect();
+    cleaned.trim().to_string()
+}
+
+/// True when `trimmed` contains characters that cause URL parser differentials (`\`,
+/// whitespace, or ASCII/Unicode control characters).
+pub(crate) fn has_ambiguous_url_chars(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+}
 const DEFAULT_BASE: &str = "https://api.telegram.org";
 const LONG_POLL_SECS: u64 = 25;
 
@@ -129,9 +155,9 @@ impl Telegram {
     }
 
     /// Central classifier for every Telegram inline link button (`send_preview`, `send_secret_card`,
-    /// and `send_menu`). Rejects non-HTTPS or credential-bearing URLs; emits `"web_app"` only in
-    /// private chats (`chat_id > 0`) for `{own_live_origin} ∪ mini_app_origins`, and emits a
-    /// standard `"url"` button (which triggers Telegram's domain confirmation dialog) otherwise.
+    /// and `send_menu`). Rejects non-HTTPS, credential-bearing, or parser-ambiguous URLs; emits
+    /// `"web_app"` only in private chats (`chat_id > 0`) for `{own_live_origin} ∪ mini_app_origins`
+    /// (failing closed to `"url"` when `live_origin` is unset), and emits canonical WHATWG URLs.
     /// External (`!daemon_viewer`) cross-origin buttons always carry their host suffix in the label.
     pub(crate) fn classify_url_button(
         &self,
@@ -140,21 +166,20 @@ impl Telegram {
         daemon_viewer: bool,
     ) -> Option<serde_json::Value> {
         let trimmed = raw_url.trim();
+        if has_ambiguous_url_chars(trimmed) {
+            return None;
+        }
         let parsed = reqwest::Url::parse(trimmed).ok()?;
         let url_origin = store::canonical_https_origin(&parsed)?;
         let host_display = url_origin.strip_prefix("https://").unwrap_or(&url_origin);
 
         let own_live = self.live_origin.as_ref().and_then(|f| f());
-        let in_own_live = match (&own_live, daemon_viewer) {
-            (Some(own), _) => own == &url_origin,
-            // Standalone unit tests construct `Telegram::new` directly without wiring a daemon
-            // `live_origin` callback; daemon-minted viewer calls remain trusted there while
-            // external links never qualify as `own_live_origin`.
-            (None, true) => true,
-            (None, false) => false,
+        let in_own_live = match &own_live {
+            Some(own) => own == &url_origin,
+            None => false,
         };
         let allow_mini_app = self.chat_id > 0 && (in_own_live || self.mini_app_origins.contains(&url_origin));
-        let clean_label: String = label.trim().chars().filter(|c| !c.is_control()).collect();
+        let clean_label = strip_label_spoofing_chars(label);
         let display_label = if !daemon_viewer && !in_own_live {
             let suffix = format!("({host_display})");
             if clean_label.ends_with(&suffix) {
@@ -166,10 +191,11 @@ impl Telegram {
             clean_label
         };
 
+        let canonical_url = parsed.as_str();
         if allow_mini_app {
-            Some(json!({ "text": display_label, "web_app": { "url": trimmed } }))
+            Some(json!({ "text": display_label, "web_app": { "url": canonical_url } }))
         } else {
-            Some(json!({ "text": display_label, "url": trimmed }))
+            Some(json!({ "text": display_label, "url": canonical_url }))
         }
     }
 
@@ -1394,5 +1420,58 @@ mod tests {
                 Some((approval_id.to_string(), expected))
             );
         }
+    }
+
+    #[test]
+    fn classify_url_button_fails_closed_without_live_origin_rejects_backslash_and_strips_bidi() {
+        use super::Telegram;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Fail-closed: `live_origin == None` NEVER emits `"web_app"`, even when `daemon_viewer == true`!
+        let tg_no_live = Telegram::new("tok".into(), 4242, "", dir.path().join("a.cursor"));
+        let btn = tg_no_live
+            .classify_url_button("Open live browser", "https://box.tail.ts.net:8443/s/tok", true)
+            .unwrap();
+        assert_eq!(btn["url"], "https://box.tail.ts.net:8443/s/tok");
+        assert!(btn.get("web_app").is_none(), "missing live_origin must fail closed to plain url button");
+
+        // With matching `live_origin`, `daemon_viewer == true` emits `"web_app"`.
+        let tg_live = Telegram::new("tok".into(), 4242, "", dir.path().join("b.cursor"))
+            .with_live_origin(Arc::new(|| Some("https://box.tail.ts.net:8443".into())))
+            .with_mini_app_origins(["https://trusted.example.com"]);
+        let ok_live = tg_live
+            .classify_url_button("Open live browser", "https://BOX.tail.ts.net:8443/s/tok", true)
+            .unwrap();
+        assert_eq!(ok_live["web_app"]["url"], "https://box.tail.ts.net:8443/s/tok");
+
+        // 2. Reject `\`, whitespace, and control chars so `https://trusted.example.com\@evil.com` is rejected.
+        for bad in [
+            r"https://trusted.example.com\@evil.com",
+            r"https://trusted.example.com\path",
+            "https://trusted.example.com/a b",
+            "https://trusted.example.com/\x07x",
+        ] {
+            assert!(
+                tg_live.classify_url_button("Open", bad, false).is_none(),
+                "ambiguous URL `{bad}` must be rejected"
+            );
+        }
+
+        // Canonical WHATWG serialized URL (`parsed.as_str()`) is emitted in JSON.
+        let canon = tg_live
+            .classify_url_button("Review", "HTTPS://TRUSTED.EXAMPLE.COM:443/r/1", false)
+            .unwrap();
+        assert_eq!(canon["web_app"]["url"], "https://trusted.example.com/r/1");
+        assert_eq!(canon["text"], "Review (trusted.example.com)");
+
+        // 3. Bidi overrides/isolates and zero-width characters are stripped from labels.
+        let spoofed = "Open \u{202E}moc.elpmaxe\u{202C}\u{200B}\u{2066}item\u{2069}\u{FEFF}";
+        let safe_btn = tg_live
+            .classify_url_button(spoofed, "https://evil.example.org/p", false)
+            .unwrap();
+        let rendered = safe_btn["text"].as_str().unwrap();
+        assert!(!rendered.chars().any(|c| matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')));
+        assert!(rendered.ends_with("(evil.example.org)"), "{rendered}");
     }
 }

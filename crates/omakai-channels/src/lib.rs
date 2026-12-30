@@ -276,6 +276,18 @@ pub trait Host: Send + Sync {
     fn ensure_browser_live_url(&self, channel: &str, _may_control: bool) -> Option<String> {
         self.browser_live_url(channel)
     }
+    /// True when the live browser viewer is active and currently busy in another conversation.
+    fn browser_live_busy(&self, _channel: &str) -> bool {
+        false
+    }
+    /// True when `[browser] share_mode = "view"` restricts live browser links to watch-only.
+    fn browser_live_watch_only(&self) -> bool {
+        false
+    }
+    /// Global `[channels.telegram] mini_app_origins` configured in `config.toml`.
+    fn global_telegram_mini_app_origins(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Canonical `https://host[:port]` origin of the daemon's own live viewer server, if active.
     fn live_public_origin(&self) -> Option<String> {
         None

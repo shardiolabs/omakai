@@ -3,7 +3,7 @@
 
 use crate::ws::{WsStream, is_loopback_host};
 use anyhow::{Context, Result, anyhow, bail};
-use omakai_core::config::BrowserConfig;
+use omakai_core::config::{BrowserConfig, BrowserShareMode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -77,14 +77,17 @@ pub(crate) const BLOCKED_ORIGIN_PAGE_MSG: &str =
     "Blocked: the page is on a protected origin in [browser] blocked_origins (or channel mini_app_origins), which Omakai does not read or control.";
 
 /// Parse and canonicalize an exact `http://` or `https://` origin (`scheme://lowercase_host[:port]`,
-/// omitting default ports 80/443), rejecting wildcards, credentials, paths, queries, and fragments.
+/// omitting default ports 80/443 and trailing DNS dots), rejecting wildcards, credentials, paths, queries, and fragments.
 pub fn parse_blocked_origin(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("blocked origin cannot be empty");
     }
-    if trimmed.contains('*') || trimmed.chars().any(char::is_whitespace) {
-        bail!("blocked origin `{trimmed}` must be an exact origin without wildcards or whitespace");
+    if trimmed.contains('*')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        bail!("blocked origin `{trimmed}` must be an exact origin without wildcards, backslashes, or whitespace");
     }
     let Some((_, rest)) = trimmed.split_once("://") else {
         bail!("blocked origin `{trimmed}` must start with https:// or http://");
@@ -104,7 +107,10 @@ pub fn parse_blocked_origin(raw: &str) -> Result<String> {
     let Some(host) = parsed.host_str() else {
         bail!("blocked origin `{trimmed}` has no host");
     };
-    let host_lower = host.to_ascii_lowercase();
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() {
+        bail!("blocked origin `{trimmed}` has no host");
+    }
     let default_port = if parsed.scheme() == "https" { 443 } else { 80 };
     Ok(match parsed.port() {
         Some(port) if port != default_port => format!("{}://{host_lower}:{port}", parsed.scheme()),
@@ -112,13 +118,17 @@ pub fn parse_blocked_origin(raw: &str) -> Result<String> {
     })
 }
 
-/// Canonical `http(s)://lowercase_host[:non_default_port]` origin of any web URL.
+/// Canonical `http(s)://lowercase_host[:non_default_port]` origin of any web URL,
+/// normalizing trailing DNS dots on hostnames (`admin.example.com.` -> `admin.example.com`).
 pub(crate) fn canonical_web_origin(url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(url.trim()).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
     let default_port = if parsed.scheme() == "https" { 443 } else { 80 };
     Some(match parsed.port() {
         Some(port) if port != default_port => format!("{}://{host}:{port}", parsed.scheme()),
@@ -538,6 +548,10 @@ impl CdpClient {
         Ok(())
     }
 
+    pub(crate) fn share_mode(&self) -> BrowserShareMode {
+        self.config.share_mode
+    }
+
     pub(crate) fn set_extra_blocked_origins(&self, origins: Vec<String>) {
         let mut set = BTreeSet::new();
         for raw in origins {
@@ -555,13 +569,31 @@ impl CdpClient {
         let Some(origin) = canonical_web_origin(url) else {
             return false;
         };
-        if self.configured_blocked_origins.contains(&origin) {
+        let extra = self.extra_blocked_origins.read().unwrap_or_else(|p| p.into_inner());
+        let matches_blocked = |candidate: &str| {
+            self.configured_blocked_origins.contains(candidate) || extra.contains(candidate)
+        };
+        if matches_blocked(&origin) {
             return true;
         }
-        self.extra_blocked_origins
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(&origin)
+        // Also block `http://` on the same host when `https://host` (or `https://host:port`)
+        // is in `blocked_origins` so scheme downgrade cannot bypass origin isolation.
+        if let Some(authority) = origin.strip_prefix("http://") {
+            let https_same = format!("https://{authority}");
+            if matches_blocked(&https_same) {
+                return true;
+            }
+            let host_only = if let Some(bracketed) = authority.strip_prefix('[') {
+                bracketed.split_once(']').map(|(v6, _)| format!("[{v6}]")).unwrap_or_else(|| authority.to_string())
+            } else {
+                authority.split(':').next().unwrap_or(authority).to_string()
+            };
+            let https_host = format!("https://{host_only}");
+            if https_host != https_same && matches_blocked(&https_host) {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn validate_nav_url(&self, raw: &str) -> Result<String> {

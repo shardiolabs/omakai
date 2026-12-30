@@ -17,6 +17,7 @@ pub struct Config {
     pub approvals: ApprovalConfig,
     pub mcp: McpConfig,
     pub browser: BrowserConfig,
+    pub channels: ChannelsConfig,
     pub computer: ComputerConfig,
     pub skills: SkillsConfig,
     pub sandbox: SandboxConfig,
@@ -419,6 +420,23 @@ impl Default for McpConfig {
     }
 }
 
+/// Remote `/s/<token>` browser sharing level when `tailscale` or `live_public_url` is active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserShareMode {
+    /// Disable `/s/<token>` browser viewer links (`/v/`, `/a/`, and `/d/` links remain unaffected).
+    Off,
+    /// Watch-only `/s/<token>` links: viewers can watch frames and stop a running task, never take control or approve.
+    View,
+    /// Interactive `/s/<token>` links on writable channels (watch-only on `read-only` channels).
+    #[default]
+    Takeover,
+}
+
+fn default_browser_share_ttl_secs() -> u64 {
+    900
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BrowserConfig {
@@ -465,6 +483,12 @@ pub struct BrowserConfig {
     /// open, read, click, or type into (automatically unioned with all channels' `mini_app_origins`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_origins: Vec<String>,
+    /// Remote `/s/<token>` browser viewer capability: `"off"`, `"view"` (watch-only), or `"takeover"` (default).
+    #[serde(default)]
+    pub share_mode: BrowserShareMode,
+    /// Lifetime in seconds for `/s/<token>` browser viewer links (`30..=7200`, default `900`).
+    #[serde(default = "default_browser_share_ttl_secs")]
+    pub share_ttl_secs: u64,
 }
 
 impl Default for BrowserConfig {
@@ -486,8 +510,25 @@ impl Default for BrowserConfig {
             live_public_url: String::new(),
             live_allowed_users: Vec::new(),
             blocked_origins: Vec::new(),
+            share_mode: BrowserShareMode::Takeover,
+            share_ttl_secs: default_browser_share_ttl_secs(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChannelsConfig {
+    pub telegram: TelegramChannelConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TelegramChannelConfig {
+    /// Exact `https://host[:port]` origins allowed to open inside Telegram Mini App (`web_app`)
+    /// buttons across all private Telegram channels, and automatically added to `[browser] blocked_origins`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mini_app_origins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -796,8 +837,20 @@ impl Config {
                     format!("invalid config {}{hint}", path.display())
                 })?;
                 for raw in &cfg.browser.blocked_origins {
-                    validate_exact_origin_syntax(raw)
+                    validate_exact_origin_syntax(raw, false)
                         .with_context(|| format!("invalid [browser] blocked_origins entry in {}", path.display()))?;
+                }
+                if !(30..=7200).contains(&cfg.browser.share_ttl_secs) {
+                    anyhow::bail!(
+                        "invalid [browser] share_ttl_secs = {} in {}: expected 30..=7200 seconds",
+                        cfg.browser.share_ttl_secs,
+                        path.display()
+                    );
+                }
+                for raw in &cfg.channels.telegram.mini_app_origins {
+                    validate_exact_origin_syntax(raw, true).with_context(|| {
+                        format!("invalid [channels.telegram] mini_app_origins entry in {}", path.display())
+                    })?;
                 }
                 Ok(cfg)
             }
@@ -807,18 +860,25 @@ impl Config {
     }
 }
 
-fn validate_exact_origin_syntax(raw: &str) -> Result<()> {
+fn validate_exact_origin_syntax(raw: &str, https_only: bool) -> Result<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         anyhow::bail!("origin cannot be empty");
     }
-    if trimmed.contains('*') || trimmed.chars().any(char::is_whitespace) {
-        anyhow::bail!("`{trimmed}` must be an exact origin without wildcards or whitespace");
+    if trimmed.contains('*')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        anyhow::bail!("`{trimmed}` must be an exact origin without wildcards, backslashes, control characters, or whitespace");
     }
     let Some((scheme, rest)) = trimmed.split_once("://") else {
-        anyhow::bail!("`{trimmed}` must start with https:// or http://");
+        anyhow::bail!("`{trimmed}` must start with https://{}", if https_only { "" } else { " or http://" });
     };
-    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+    if https_only {
+        if !scheme.eq_ignore_ascii_case("https") {
+            anyhow::bail!("`{trimmed}` must use https://");
+        }
+    } else if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
         anyhow::bail!("`{trimmed}` must use https:// or http://");
     }
     if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
@@ -851,7 +911,7 @@ fn validate_exact_origin_syntax(raw: &str) -> Result<()> {
     } else {
         rest
     };
-    if host_part.is_empty() {
+    if host_part.trim_end_matches('.').is_empty() {
         anyhow::bail!("`{trimmed}` has no host");
     }
     Ok(())
@@ -1184,5 +1244,36 @@ model = "c"
         std::fs::write(&p, "[legacy_runner]\nbase_url = \"http://127.0.0.1:9000/v1\"\n").unwrap();
         let err = Config::load_from(&p).unwrap_err().to_string();
         assert!(err.contains("[keystone]") && err.contains("omakai daemon restart"), "{err}");
+    }
+
+    #[test]
+    fn browser_share_mode_ttl_and_telegram_mini_app_origins_validate() {
+        let def = Config::default();
+        assert_eq!(def.browser.share_mode, BrowserShareMode::Takeover);
+        assert_eq!(def.browser.share_ttl_secs, 900);
+        assert!(def.channels.telegram.mini_app_origins.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "[browser]\nshare_mode = \"view\"\nshare_ttl_secs = 300\n\n[channels.telegram]\nmini_app_origins = [\"https://review.example.com:8443\"]\n",
+        )
+        .unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.browser.share_mode, BrowserShareMode::View);
+        assert_eq!(c.browser.share_ttl_secs, 300);
+        assert_eq!(c.channels.telegram.mini_app_origins, ["https://review.example.com:8443"]);
+
+        for bad in [
+            "[browser]\nshare_ttl_secs = 29\n",
+            "[browser]\nshare_ttl_secs = 7201\n",
+            "[browser]\nshare_mode = \"bogus\"\n",
+            "[channels.telegram]\nmini_app_origins = [\"http://review.example.com\"]\n",
+            "[channels.telegram]\nmini_app_origins = [\"https://review.example.com/path\"]\n",
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            assert!(Config::load_from(&p).is_err(), "{bad} must be rejected");
+        }
     }
 }

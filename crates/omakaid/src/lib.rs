@@ -206,13 +206,20 @@ impl omakai_browser::LiveShareSender for DaemonLiveShareSender {
                     .into(),
             );
         }
-        let Some(url) = self.browser.ensure_live_url(&channel, true) else {
-            return Err(
-                "Live browser view is off. Enable [browser] in config.toml and start `omakaid --tailscale` (or set `live_public_url`)."
-                    .into(),
-            );
+        let watch_only = self.browser.share_mode() == omakai_core::config::BrowserShareMode::View;
+        let url = match self.browser.ensure_live_url_outcome(&channel, !watch_only) {
+            omakai_browser::EnsureViewerOutcome::Ready(url) => url,
+            omakai_browser::EnsureViewerOutcome::Busy => {
+                return Err("Live browser view is busy in another conversation right now.".into());
+            }
+            omakai_browser::EnsureViewerOutcome::Off => {
+                return Err(
+                    "Live browser view is off. Enable [browser] in config.toml (with share_mode = \"view\" or \"takeover\") and start `omakaid --tailscale` (or set `live_public_url`)."
+                        .into(),
+                );
+            }
         };
-        channels.send_live_browser_card(&channel, &url).await
+        channels.send_live_browser_card(&channel, &url, watch_only).await
     }
 }
 
@@ -282,8 +289,9 @@ pub async fn build(mut config: Config) -> Result<Built> {
         .enabled
         .then(|| Arc::new(VaultLoginProvider(vault_store.clone())) as Arc<dyn omakai_browser::LoginProvider>);
     let browser = omakai_browser::BrowserHost::new_with_logins(&config, login_provider);
-    browser.set_extra_blocked_origins(omakai_channels::store::collect_all_mini_app_origins(
+    browser.set_extra_blocked_origins(omakai_channels::store::collect_all_mini_app_origins_with(
         &omakai_channels::store::dir(),
+        &config.channels.telegram.mini_app_origins,
     ));
     browser.remove_stale_tailscale_rule();
     let skills = omakai_skills::Skills::from_config_for_profile(&config, profile)?;

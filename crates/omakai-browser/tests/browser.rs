@@ -2200,11 +2200,17 @@ async fn blocked_origins_and_share_live_enforce_origin_isolation_and_opaque_chan
     let tabs = find_tool(&host, "browser__tabs").await;
     let share = find_tool(&host, "browser__share_live").await;
 
-    // 1. Initial navigation to either blocked_origins or mini_app_origins is denied at risk() and call().
+    // 1. Initial navigation to either blocked_origins or mini_app_origins is denied at risk() and call(),
+    //    including trailing-dot hostnames and `http://` scheme downgrades on a blocked `https://` host.
     assert_eq!(nav.risk(&json!({ "url": "https://admin.example.com/settings" })).risk, Risk::Deny);
+    assert_eq!(nav.risk(&json!({ "url": "https://admin.example.com./settings" })).risk, Risk::Deny);
+    assert_eq!(nav.risk(&json!({ "url": "http://admin.example.com/settings" })).risk, Risk::Deny);
+    assert_eq!(nav.risk(&json!({ "url": "http://admin.example.com./settings" })).risk, Risk::Deny);
     assert_eq!(nav.risk(&json!({ "url": "https://approvals.example.org:8443/p/123" })).risk, Risk::Deny);
+    assert_eq!(nav.risk(&json!({ "url": "http://approvals.example.org:8443/p/123" })).risk, Risk::Deny);
     assert_eq!(nav.risk(&json!({ "url": "https://approvals.example.org/other-port" })).risk, Risk::Ask);
     assert!(nav.call(json!({ "url": "https://admin.example.com/settings" }), &ctx()).await.is_error);
+    assert!(nav.call(json!({ "url": "http://admin.example.com/settings" }), &ctx()).await.is_error);
 
     // 2. HTTP redirect onto a blocked origin moves the tab to about:blank; tabs redacts blocked URLs and snapshot refuses & moves to about:blank.
     {
@@ -2226,6 +2232,16 @@ async fn blocked_origins_and_share_live_enforce_origin_isolation_and_opaque_chan
     assert!(!tabs_out.content.contains("secret_tok"), "{}", tabs_out.content);
     assert!(tabs_out.content.contains("[blocked origin]"), "{}", tabs_out.content);
 
+    // Managed preview screenshot capture also refuses blocked origins so chat/live frames never capture them.
+    let mut managed_blocked_cfg = enabled_config(&mock.base_url);
+    managed_blocked_cfg.browser.attach_existing = false;
+    managed_blocked_cfg.browser.blocked_origins = vec!["https://approvals.example.org:8443".into()];
+    let managed_blocked_host = BrowserHost::with_profile(&managed_blocked_cfg, dir.path().join("managed-blocked"));
+    assert!(
+        managed_blocked_host.preview(&omakai_core::CancellationToken::new()).await.is_none(),
+        "preview() must return None when active page is on a blocked origin"
+    );
+
     let snap_out = snapshot.call(json!({}), &ctx()).await;
     assert!(snap_out.is_error, "{}", snap_out.content);
     assert!(!snap_out.content.contains("sensitive") && !snap_out.content.contains("secret_tok"), "{}", snap_out.content);
@@ -2241,6 +2257,13 @@ async fn blocked_origins_and_share_live_enforce_origin_isolation_and_opaque_chan
     let managed_host = BrowserHost::with_profile(&managed_cfg, dir.path().join("managed"));
     let share = find_tool(&managed_host, "browser__share_live").await;
     assert!(share.risk(&json!({})).always_ask);
+
+    let mut share_off_cfg = managed_cfg.clone();
+    share_off_cfg.browser.share_mode = omakai_core::config::BrowserShareMode::Off;
+    let share_off_host = BrowserHost::with_profile(&share_off_cfg, dir.path().join("managed-off"));
+    let share_off = find_tool(&share_off_host, "browser__share_live").await;
+    assert_eq!(share_off.risk(&json!({})).risk, Risk::Deny);
+    assert!(share_off.call(json!({}), &ctx()).await.is_error);
 
     let mut trigger_ctx = ctx();
     trigger_ctx.unattended = true;

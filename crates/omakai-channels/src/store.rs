@@ -96,14 +96,18 @@ pub fn check(file: &ChannelFile) -> Result<()> {
 }
 
 /// Parse and canonicalize an exact `https://host[:port]` origin for `mini_app_origins`.
-/// Rejects `http://`, wildcards, userinfo, paths, queries, and fragments.
+/// Rejects `http://`, wildcards, backslashes, userinfo, paths, queries, and fragments,
+/// and normalizes trailing DNS dots (`https://app.example.com.` -> `https://app.example.com`).
 pub fn parse_mini_app_origin(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("`mini_app_origins` entry cannot be empty.");
     }
-    if trimmed.contains('*') || trimmed.chars().any(char::is_whitespace) {
-        bail!("`mini_app_origins` entry `{trimmed}` must be an exact origin without wildcards or whitespace.");
+    if trimmed.contains('*')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        bail!("`mini_app_origins` entry `{trimmed}` must be an exact origin without wildcards, backslashes, or whitespace.");
     }
     let Some((_, rest)) = trimmed.split_once("://") else {
         bail!("`mini_app_origins` entry `{trimmed}` must start with `https://`.");
@@ -127,7 +131,10 @@ pub fn parse_mini_app_origin(raw: &str) -> Result<String> {
     let Some(host) = parsed.host_str() else {
         bail!("`mini_app_origins` entry `{trimmed}` has no host.");
     };
-    let host_lower = host.to_ascii_lowercase();
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() {
+        bail!("`mini_app_origins` entry `{trimmed}` has no host.");
+    }
     Ok(match parsed.port() {
         Some(port) if port != 443 => format!("https://{host_lower}:{port}"),
         _ => format!("https://{host_lower}"),
@@ -139,7 +146,10 @@ pub fn canonical_https_origin(url: &reqwest::Url) -> Option<String> {
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return None;
     }
-    let host = url.host_str()?.to_ascii_lowercase();
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
     Some(match url.port() {
         Some(port) if port != 443 => format!("https://{host}:{port}"),
         _ => format!("https://{host}"),
@@ -149,7 +159,18 @@ pub fn canonical_https_origin(url: &reqwest::Url) -> Option<String> {
 /// Collect canonical `mini_app_origins` across every valid channel file in `dir` so
 /// `[browser] blocked_origins` automatically isolates all configured Mini App origins.
 pub fn collect_all_mini_app_origins(dir: &Path) -> Vec<String> {
+    collect_all_mini_app_origins_with(dir, &[])
+}
+
+/// Collect canonical `mini_app_origins` across every valid channel file in `dir`, unioned
+/// with global `[channels.telegram] mini_app_origins` from `config.toml`.
+pub fn collect_all_mini_app_origins_with(dir: &Path, extra: &[String]) -> Vec<String> {
     let mut set = std::collections::BTreeSet::new();
+    for raw in extra {
+        if let Ok(origin) = parse_mini_app_origin(raw) {
+            set.insert(origin);
+        }
+    }
     for (_, res) in load_all(dir) {
         if let Ok(file) = res {
             for raw in &file.mini_app_origins {

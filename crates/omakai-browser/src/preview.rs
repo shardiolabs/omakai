@@ -32,7 +32,7 @@ pub(crate) async fn capture(cdp: &CdpClient, cancel: &CancellationToken) -> Opti
     // Never launches: no browser means the agent is not on a page. And only looks: the
     // agent's refs and its choice of tab are not this picture's to change.
     let page = cdp.peek_active_page(cancel).await.ok()?;
-    if cdp.is_devtools_url(&page.url) {
+    if cdp.is_devtools_url(&page.url) || cdp.is_blocked_origin_url(&page.url) {
         return None;
     }
     let host = host_of(&page.url)?;

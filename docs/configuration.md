@@ -131,6 +131,11 @@ live_bind = ""                 # where the live view listens: a loopback address
 live_public_url = ""           # https:// address of your own proxy in front of live_bind, instead of Tailscale; turns the live view on
 live_allowed_users = []        # Tailscale logins that may open the live view and the secret form; empty means the owner of this machine, see channels.md
 blocked_origins = []           # exact http(s)://host[:port] origins browser__* tools may never open or read (unioned with channel mini_app_origins)
+share_mode = "takeover"        # /s/<token> browser sharing level: "off", "view" (watch-only), or "takeover" (default)
+share_ttl_secs = 900           # /s/<token> browser viewer link lifetime in seconds (30..=7200)
+
+[channels.telegram]
+mini_app_origins = []          # global exact https://host[:port] origins allowed as Telegram Mini Apps across private chats (also added to blocked_origins)
 
 [computer]
 enabled = false                # set true to expose native zero-root Wayland desktop tools (`computer__*`); see computer-use.md

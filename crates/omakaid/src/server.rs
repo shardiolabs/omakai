@@ -183,6 +183,28 @@ impl omakai_channels::Host for ChannelHost {
         self.0.upgrade()?.parts.browser.ensure_live_url(channel, may_control)
     }
 
+    fn browser_live_busy(&self, channel: &str) -> bool {
+        self.0.upgrade().is_some_and(|d| d.parts.browser.is_live_busy_for(channel))
+    }
+
+    fn browser_live_watch_only(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|d| d.parts.browser.share_mode() == omakai_core::config::BrowserShareMode::View)
+    }
+
+    fn global_telegram_mini_app_origins(&self) -> Vec<String> {
+        omakai_core::Config::load()
+            .ok()
+            .map(|c| c.channels.telegram.mini_app_origins)
+            .or_else(|| self.0.upgrade().map(|d| d.parts.config.channels.telegram.mini_app_origins.clone()))
+            .unwrap_or_default()
+    }
+
+    fn browser_live_enabled(&self) -> bool {
+        self.0.upgrade().is_some_and(|d| d.parts.browser.live_browser_share_enabled())
+    }
+
     fn live_public_origin(&self) -> Option<String> {
         self.0.upgrade()?.parts.browser.live_public_origin()
     }
@@ -386,10 +408,15 @@ impl Daemon {
 
     /// Start the channels in `~/.config/omakai/channels`. Needs the tokio runtime.
     pub fn start_channels(&self) {
+        let global_origins = omakai_core::Config::load()
+            .ok()
+            .map(|c| c.channels.telegram.mini_app_origins)
+            .unwrap_or_else(|| self.parts.config.channels.telegram.mini_app_origins.clone());
         self.parts
             .browser
-            .set_extra_blocked_origins(omakai_channels::store::collect_all_mini_app_origins(
+            .set_extra_blocked_origins(omakai_channels::store::collect_all_mini_app_origins_with(
                 &omakai_channels::store::dir(),
+                &global_origins,
             ));
         if let Some(channels) = self.channels.get() {
             channels.reload();

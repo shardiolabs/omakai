@@ -102,4 +102,6 @@ live_bind = ""           # where the live view listens; loopback only, 127.0.0.1
 live_public_url = ""     # https:// address of your own proxy, instead of Tailscale
 live_allowed_users = []  # Tailscale logins that may open the live view and the secret form; empty means the owner of this machine
 blocked_origins = []     # exact http(s)://host[:port] origins browser__* tools may never open or read (unioned with channel mini_app_origins)
+share_mode = "takeover"  # "off", "view" (watch-only), or "takeover" (default)
+share_ttl_secs = 900     # /s/<token> browser viewer link lifetime in seconds (30..=7200)
 ```

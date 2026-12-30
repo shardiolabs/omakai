@@ -14,7 +14,8 @@ mod ws;
 pub use cdp::{find_browser_binary, parse_blocked_origin, validate_navigation_url};
 pub use live::{
     ApprovalProvider, ArtifactFile, ArtifactProvider, DesktopApproval, DesktopProvider,
-    DesktopVoiceReply, LiveApproval, ModeProvider, SecretHandler, SecretSubmission,
+    DesktopVoiceReply, EnsureViewerOutcome, LiveApproval, ModeProvider, SecretHandler,
+    SecretSubmission,
 };
 pub use preview::Preview;
 
@@ -186,13 +187,44 @@ impl BrowserHost {
         self.live.as_ref()?.public_origin()
     }
 
+    /// Configured `/s/<token>` browser sharing mode (`off`, `view`, or `takeover`).
+    pub fn share_mode(&self) -> omakai_core::config::BrowserShareMode {
+        self.cdp.share_mode()
+    }
+
+    /// True when `/s/<token>` browser viewer links are enabled and active.
+    pub fn live_browser_share_enabled(&self) -> bool {
+        self.enabled
+            && self.cdp.share_mode() != omakai_core::config::BrowserShareMode::Off
+            && !self.cdp.uses_external_browser()
+            && self.live_public_origin().is_some()
+    }
+
+    /// True when another conversation currently holds a running turn or active control of the browser.
+    pub fn is_live_busy_for(&self, channel: &str) -> bool {
+        self.enabled && self.live.as_ref().is_some_and(|live| live.is_busy_for(channel))
+    }
+
+    /// Mint or reuse a `/s/<token>` viewer URL for `channel` on demand (`/browser` or
+    /// `browser__share_live`), returning a typed [`EnsureViewerOutcome`] distinguishing
+    /// `Busy` (another conversation owns the browser) from `Off`.
+    pub fn ensure_live_url_outcome(&self, channel: &str, may_control: bool) -> EnsureViewerOutcome {
+        if !self.enabled {
+            return EnsureViewerOutcome::Off;
+        }
+        let Some(live) = &self.live else {
+            return EnsureViewerOutcome::Off;
+        };
+        live.ensure_viewer_url_outcome(channel, may_control)
+    }
+
     /// Mint or reuse a `/s/<token>` viewer URL for `channel` on demand (`/browser` or
     /// `browser__share_live`), even when continuous `previews` screenshots are off.
     pub fn ensure_live_url(&self, channel: &str, may_control: bool) -> Option<String> {
-        if !self.enabled {
-            return None;
+        match self.ensure_live_url_outcome(channel, may_control) {
+            EnsureViewerOutcome::Ready(url) => Some(url),
+            EnsureViewerOutcome::Busy | EnsureViewerOutcome::Off => None,
         }
-        self.live.as_ref()?.ensure_viewer_url(channel, may_control)
     }
 
     /// The link to the live view for the channel's running turn, when the live view is on

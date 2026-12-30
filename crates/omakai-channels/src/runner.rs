@@ -292,6 +292,7 @@ impl Runner {
             }
         }
         reader.abort();
+        let _ = reader.await;
         // The loop ends when the channel is removed or disabled, or the daemon stops: a link
         // to a Space must not outlive the chat it was sent to.
         self.host.revoke_artifact_links(&self.name);
@@ -1449,10 +1450,22 @@ impl Runner {
     }
 
     async fn handle_browser_command(&self, conv: &mut Conversation) {
-        let Some(url) = self.host.ensure_browser_live_url(&self.name, !self.read_only) else {
+        if self.host.browser_live_busy(&self.name) {
             let _ = self
-                .say("Live browser view is off. Set `enabled = true` under [browser] in ~/.config/omakai/config.toml and start `omakaid --tailscale` (or set `live_public_url`).")
+                .say("Live browser view is busy in another conversation right now.")
                 .await;
+            return;
+        }
+        let Some(url) = self.host.ensure_browser_live_url(&self.name, !self.read_only) else {
+            if self.host.browser_live_busy(&self.name) {
+                let _ = self
+                    .say("Live browser view is busy in another conversation right now.")
+                    .await;
+            } else {
+                let _ = self
+                    .say("Live browser view is off. Set `enabled = true` (with `share_mode = \"view\"` or `\"takeover\"`) under [browser] in ~/.config/omakai/config.toml and start `omakaid --tailscale` (or set `live_public_url`).")
+                    .await;
+            }
             return;
         };
         let items = vec![MenuItem {
@@ -1461,6 +1474,8 @@ impl Runner {
         }];
         let header = if self.read_only {
             "Live browser (watch-only — this channel is read-only):"
+        } else if self.host.browser_live_watch_only() {
+            "Live browser (watch-only — remote takeover is off):"
         } else {
             "Live browser — watch, approve, or take control:"
         };

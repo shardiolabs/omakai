@@ -1659,6 +1659,12 @@ impl Tool for ShareLiveTool {
                 "Live browser sharing is only available for Omakai's managed browser, not an external browser (`attach_existing = true`).",
             );
         }
+        if self.cdp.share_mode() == omakai_core::config::BrowserShareMode::Off {
+            return RiskDecision::deny(
+                "browser share_live",
+                "Live browser sharing is disabled (`[browser] share_mode = \"off\"`).",
+            );
+        }
         RiskDecision::ask_always(
             "browser share_live",
             "it sends an interactive live browser control link to the current chat",
@@ -1680,6 +1686,9 @@ impl Tool for ShareLiveTool {
         }
         if self.cdp.uses_external_browser() {
             return ToolOutput::error("Live browser sharing is only available for Omakai's managed browser.");
+        }
+        if self.cdp.share_mode() == omakai_core::config::BrowserShareMode::Off {
+            return ToolOutput::error("Live browser sharing is disabled (`[browser] share_mode = \"off\"`).");
         }
         let sender = self.sender.read().unwrap_or_else(|p| p.into_inner()).clone();
         let Some(sender) = sender else {

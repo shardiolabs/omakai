@@ -1602,7 +1602,8 @@ async fn telegram_edits_single_preview_card_in_place_and_gates_open_browser_on_h
     use omakai_channels::telegram::Telegram;
     let (base, seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":99}}"#.into()).await;
     let dir = tempfile::tempdir().unwrap();
-    let chat = Telegram::new("123:abc".into(), 4242, &base, dir.path().join("t.cursor"));
+    let chat = Telegram::new("123:abc".into(), 4242, &base, dir.path().join("t.cursor"))
+        .with_live_origin(std::sync::Arc::new(|| Some("https://box.tailnet.ts.net:8443".into())));
 
     // Plain http:// live_url is NOT offered on Telegram (requires Tailscale / https://).
     let mut p_http = page();
@@ -1647,7 +1648,8 @@ async fn telegram_sends_secure_store_mini_app_button_when_https_and_fallback_whe
     use omakai_channels::telegram::Telegram;
     let (base, seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":77}}"#.into()).await;
     let dir = tempfile::tempdir().unwrap();
-    let chat = Telegram::new("123:abc".into(), 4242, &base, dir.path().join("t.cursor"));
+    let chat = Telegram::new("123:abc".into(), 4242, &base, dir.path().join("t.cursor"))
+        .with_live_origin(std::sync::Arc::new(|| Some("https://box.tailnet.ts.net:8443".into())));
     let req = sample_secret_request();
 
     chat.send_secret_card(&req, Some("https://box.tailnet.ts.net:8443/v/tok123")).await.unwrap();
@@ -2522,7 +2524,8 @@ async fn telegram_send_menu_renders_callback_and_webapp_buttons_and_handles_cmd_
     });
 
     let dir = tempfile::tempdir().unwrap();
-    let tg = Telegram::new("TEST_TOKEN".into(), 4242, &format!("http://{addr}"), dir.path().join("tg.cursor"));
+    let tg = Telegram::new("TEST_TOKEN".into(), 4242, &format!("http://{addr}"), dir.path().join("tg.cursor"))
+        .with_live_origin(std::sync::Arc::new(|| Some("https://box.tail.ts.net:8443".into())));
 
     tg.send_menu(
         "Spaces",
@@ -3609,10 +3612,16 @@ async fn mini_app_origins_classify_buttons_by_chat_and_origin_and_browser_comman
     assert_eq!(store::parse_mini_app_origin("HTTPS://App.Example.com:443").unwrap(), "https://app.example.com");
     assert_eq!(store::parse_mini_app_origin("https://App.Example.com:8443").unwrap(), "https://app.example.com:8443");
 
-    // 2. Proactive `send_buttons_to_in_dirs` emits `web_app` for allowlisted origin in private chat,
-    //    standard `url` button (with host suffix) for other HTTPS origins, and rejects non-HTTPS.
+    // 2. Proactive `send_buttons_to_in_dirs` unions `[channels.telegram] mini_app_origins` from
+    //    sibling `config.toml` with per-channel `mini_app_origins`, emits `web_app` for allowlisted
+    //    origins in private chats, standard `url` buttons for other HTTPS origins, and rejects non-HTTPS.
     let (base, seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":55}}"#.into()).await;
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[channels.telegram]\nmini_app_origins = [\"https://global-app.example.com\"]\n",
+    )
+    .unwrap();
     let ch_dir = dir.path().join("channels");
     let st_dir = dir.path().join("state");
     store::save(
@@ -3631,6 +3640,14 @@ async fn mini_app_origins_classify_buttons_by_chat_and_origin_and_browser_comman
     .unwrap();
     store::save_key(&ch_dir, "telegram", "123:abc").unwrap();
 
+    assert_eq!(
+        store::collect_all_mini_app_origins_with(
+            &ch_dir,
+            &["https://global-app.example.com.".into()],
+        ),
+        vec!["https://global-app.example.com".to_string(), "https://review.example.com".to_string()]
+    );
+
     assert!(
         send_buttons_to_in_dirs(
             &ch_dir,
@@ -3643,6 +3660,18 @@ async fn mini_app_origins_classify_buttons_by_chat_and_origin_and_browser_comman
         .is_err(),
         "non-HTTPS button URLs must be rejected"
     );
+    assert!(
+        send_buttons_to_in_dirs(
+            &ch_dir,
+            &st_dir,
+            "telegram",
+            "Ambiguous link",
+            &[LinkButton { label: "Open".into(), url: r"https://review.example.com\@evil.example/r/1".into() }],
+        )
+        .await
+        .is_err(),
+        "backslash parser-differential URLs must be rejected"
+    );
 
     send_buttons_to_in_dirs(
         &ch_dir,
@@ -3651,6 +3680,7 @@ async fn mini_app_origins_classify_buttons_by_chat_and_origin_and_browser_comman
         "Pending review",
         &[
             LinkButton { label: "Open review".into(), url: "https://review.example.com/r/1".into() },
+            LinkButton { label: "Global app".into(), url: "https://global-app.example.com/p/9".into() },
             LinkButton { label: "External docs".into(), url: "https://docs.other.example/guide".into() },
         ],
     )
@@ -3662,9 +3692,12 @@ async fn mini_app_origins_classify_buttons_by_chat_and_origin_and_browser_comman
     assert_eq!(kb[0][0]["text"], "Open review (review.example.com)");
     assert_eq!(kb[0][0]["web_app"]["url"], "https://review.example.com/r/1");
     assert!(kb[0][0].get("url").is_none());
-    assert_eq!(kb[1][0]["text"], "External docs (docs.other.example)");
-    assert_eq!(kb[1][0]["url"], "https://docs.other.example/guide");
-    assert!(kb[1][0].get("web_app").is_none());
+    assert_eq!(kb[1][0]["text"], "Global app (global-app.example.com)");
+    assert_eq!(kb[1][0]["web_app"]["url"], "https://global-app.example.com/p/9");
+    assert!(kb[1][0].get("url").is_none());
+    assert_eq!(kb[2][0]["text"], "External docs (docs.other.example)");
+    assert_eq!(kb[2][0]["url"], "https://docs.other.example/guide");
+    assert!(kb[2][0].get("web_app").is_none());
 
     // Non-private Telegram chat (chat_id <= 0) never emits `web_app`, even for allowlisted origins.
     let group_tg = omakai_channels::telegram::Telegram::new("123:abc".into(), -10099, &base, dir.path().join("g.cursor"))
