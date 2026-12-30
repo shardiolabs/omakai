@@ -147,6 +147,9 @@ pub struct Agent {
     model_slot: tokio::sync::Mutex<()>,
     /// Prime calls so far; a waiting call runs only if it is still the newest.
     prime_calls: AtomicU64,
+    /// Active background `prime()` cancellation token when the active client has fallback
+    /// endpoints, cancelled immediately whenever a real turn or newer prime needs `model_slot`.
+    prime_cancel: Mutex<Option<(u64, CancellationToken)>>,
     /// Sub-agents that may run at once, across every turn: `[subagents] max_parallel`.
     subagent_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -157,6 +160,21 @@ struct Running<'a>(&'a std::sync::atomic::AtomicUsize);
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Clears `Agent::prime_cancel` when the matching background `prime()` call finishes or drops.
+struct PrimeCancelGuard<'a> {
+    prime_cancel: &'a Mutex<Option<(u64, CancellationToken)>>,
+    mine: u64,
+}
+
+impl Drop for PrimeCancelGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.prime_cancel.lock().unwrap_or_else(|p| p.into_inner());
+        if active.as_ref().is_some_and(|(id, _)| *id == self.mine) {
+            *active = None;
+        }
     }
 }
 
@@ -358,6 +376,7 @@ impl Agent {
             turns: Default::default(),
             model_slot: Default::default(),
             prime_calls: AtomicU64::new(0),
+            prime_cancel: Mutex::default(),
             subagent_slots: Arc::new(tokio::sync::Semaphore::new(deps.config.subagents.max_parallel.max(1) as usize)),
             deps,
         }
@@ -460,6 +479,7 @@ impl Agent {
         events: mpsc::Sender<Event>,
         cancel: CancellationToken,
     ) -> Result<Reply> {
+        self.cancel_active_prime_if_fallbacks().await;
         let mut inbox = None;
         let result = self.turn(origin, params, events.clone(), cancel.clone(), &mut inbox, None).await;
         // A message the turn accepted and never read (the model call failed, a step could
@@ -526,6 +546,9 @@ impl Agent {
             .client()
             .await
             .context("No model is running. Start one with: omakai model use <recipe> (see: omakai model list)")?;
+        if client.has_fallbacks() {
+            self.cancel_active_prime();
+        }
         let active = self.deps.models.active().await;
         let reasoning_effort = active.as_ref().and_then(|m| self.reasoning_effort(m));
         let context_tokens = active.map(|m| m.context_tokens).filter(|t| *t > 0).unwrap_or(DEFAULT_CONTEXT_TOKENS);
@@ -747,10 +770,16 @@ impl Agent {
                 max_tokens: Some(self.deps.config.agent.max_output_tokens),
                 temperature: None,
                 reasoning_effort: reasoning_effort.clone(),
+                session_key: Some(session.id.clone()),
+                prime_only: false,
             };
 
-            // Serialize model calls across sessions and primes (single-slot local server),
-            // and drop the slot immediately after the model finishes so tools/approvals do not hold it.
+            // Serialize model calls across sessions and primes (single-slot local server).
+            // Single-endpoint primes finish without cancellation; fallback-chain primes are
+            // preempted so a stalled primary cannot block failover.
+            if client.has_fallbacks() {
+                self.cancel_active_prime();
+            }
             let slot = tokio::select! {
                 slot = self.model_slot.lock() => slot,
                 _ = cancel.cancelled() => {
@@ -1011,13 +1040,28 @@ impl Agent {
         reply(last_text, StopReason::StepLimit)
     }
 
+    fn cancel_active_prime(&self) {
+        if let Some((_, tok)) = self.prime_cancel.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            tok.cancel();
+        }
+    }
+
+    async fn cancel_active_prime_if_fallbacks(&self) {
+        let has_active = self.prime_cancel.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+        if has_active && self.deps.models.client().await.is_ok_and(|c| c.has_fallbacks()) {
+            self.cancel_active_prime();
+        }
+    }
+
     /// Have a local model read everything the next question will start with: the fixed
     /// prompt, the session's messages so far (`None`: a new session) and the desktop
     /// context. The server keeps what it read, so the question itself is then the only new
     /// text and the answer starts at once. One token is asked for. Calls run one at a time
-    /// and only the newest of those waiting runs; a call is never cut short, because a
-    /// model server may not take a dropped request well. Nothing happens for a model that
-    /// is not local. `wait` gives a newer call that long to take this one's place.
+    /// and only the newest of those waiting runs. On a single local endpoint an in-flight
+    /// prime is never cut short (turns wait for it to finish), whereas on a multi-endpoint
+    /// fallback chain an in-flight leg-0 prime is bounded and preempted by real turns so a
+    /// stalled primary cannot block failover. Nothing happens for a model that is not local.
+    /// `wait` gives a newer call that long to take this one's place.
     pub async fn prime(&self, session: Option<&str>, wait: std::time::Duration) -> Result<()> {
         if !self.deps.config.agent.warm_up {
             return Ok(());
@@ -1070,18 +1114,52 @@ impl Agent {
             max_tokens: Some(1),
             temperature: None,
             reasoning_effort: self.reasoning_effort(&active),
+            session_key: session.map(str::to_string),
+            prime_only: true,
         };
         let client = self.deps.models.client().await?;
-        let _one_at_a_time = self.model_slot.lock().await;
-        if superseded() {
+        if !client.has_fallbacks() {
+            let _one_at_a_time = self.model_slot.lock().await;
+            if superseded() {
+                return Ok(()); // a newer call, or a turn, came while this one waited
+            }
+            let started = std::time::Instant::now();
+            let (events, receiver) = mpsc::channel(1);
+            drop(receiver);
+            let _ = client.chat(request, events, CancellationToken::new()).await?;
+            tracing::info!(recipe = %active.recipe, session = session.unwrap_or("new"), ms = started.elapsed().as_millis() as u64, "model primed");
+            return Ok(());
+        }
+        let prime_token = CancellationToken::new();
+        {
+            let mut active_prime = self.prime_cancel.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((_, prev)) = active_prime.replace((mine, prime_token.clone())) {
+                prev.cancel();
+            }
+        }
+        let _clear_prime = PrimeCancelGuard { prime_cancel: &self.prime_cancel, mine };
+        if superseded() || prime_token.is_cancelled() {
+            return Ok(());
+        }
+        let _one_at_a_time = tokio::select! {
+            biased;
+            _ = prime_token.cancelled() => return Ok(()),
+            slot = self.model_slot.lock() => slot,
+        };
+        if superseded() || prime_token.is_cancelled() {
             return Ok(()); // a newer call, or a turn, came while this one waited
         }
         let started = std::time::Instant::now();
         let (events, receiver) = mpsc::channel(1);
         drop(receiver);
-        client.chat(request, events, CancellationToken::new()).await?;
-        tracing::info!(recipe = %active.recipe, session = session.unwrap_or("new"), ms = started.elapsed().as_millis() as u64, "model primed");
-        Ok(())
+        match client.chat(request, events, prime_token.clone()).await {
+            Ok(_) => {
+                tracing::info!(recipe = %active.recipe, session = session.unwrap_or("new"), ms = started.elapsed().as_millis() as u64, "model primed");
+                Ok(())
+            }
+            Err(_) if prime_token.is_cancelled() => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// The thinking effort to ask `model` for: the configured one, for a local model only.
@@ -1629,6 +1707,7 @@ impl Agent {
                             let verdict = tokio::select! {
                                 _ = turn.cancel.cancelled() => None,
                                 verdict = async {
+                                    self.cancel_active_prime_if_fallbacks().await;
                                     let _slot = self.model_slot.lock().await;
                                     judge.judge(&req).await
                                 } => Some(verdict),

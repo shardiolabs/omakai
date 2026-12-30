@@ -228,7 +228,10 @@ pub fn table(rows: &[Vec<String>]) -> Vec<String> {
 pub fn status_lines(s: &Status) -> Vec<String> {
     let mut out = vec![format!("omakaid {} · {}", s.version, state(s.state))];
     out.push(match (&s.model, &s.asleep) {
-        (Some(m), _) => format!("model    {}", model(m)),
+        (Some(m), _) => match &s.model_problem {
+            Some(notice) => format!("model    {} — {notice}", model(m)),
+            None => format!("model    {}", model(m)),
+        },
         (None, _) if s.model_problem.is_some() && s.state != State::Loading => format!("model    not running. {}", s.model_problem.as_deref().unwrap_or_default()),
         (None, Some(name)) if s.state == State::Loading => format!("model    {name} is loading"),
         (None, Some(name)) => format!("model    {name} is asleep; it loads when you ask"),

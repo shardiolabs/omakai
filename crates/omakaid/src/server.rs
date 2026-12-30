@@ -635,6 +635,7 @@ impl Daemon {
                     api_key_env: params.api_key_env.unwrap_or_default(),
                     api_key_file: params.api_key_file.map(Into::into),
                     context_tokens: params.context_tokens.unwrap_or(omakai_core::config::EndpointEntry::default().context_tokens),
+                    ..Default::default()
                 };
                 p.models.add_endpoint(endpoint).await.map_err(|e| Failure::new("bad_request", format!("{e:#}")))?;
                 Ok(Reply::Models { models: p.models.list().await? })

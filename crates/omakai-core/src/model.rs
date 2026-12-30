@@ -5,7 +5,7 @@ use omakai_proto::{ActiveModel, RecipeInfo};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatRequest {
     pub messages: Vec<Message>,
     /// Sent in the given order. Callers keep the order stable across turns.
@@ -14,6 +14,10 @@ pub struct ChatRequest {
     pub temperature: Option<f32>,
     /// How hard a reasoning model should think (`none`, `minimal`, `low`, ...). Sent only when set.
     pub reasoning_effort: Option<String>,
+    /// Optional conversation/session identifier used to isolate fallback leg stickiness across chats.
+    pub session_key: Option<String>,
+    /// Background prompt-cache warm-up call: primes only the primary local leg without failover or breaker penalties.
+    pub prime_only: bool,
 }
 
 /// Streamed while a chat call runs. The final message arrives as the call's return value.
@@ -54,6 +58,19 @@ pub trait ModelClient: Send + Sync {
         events: mpsc::Sender<ModelEvent>,
         cancel: CancellationToken,
     ) -> Result<ChatOutcome>;
+
+    /// Human-readable degradation notice (such as rejected endpoint API keys or active
+    /// fallback serving), or `None` when nominal.
+    fn health_notice(&self) -> Option<String> {
+        None
+    }
+
+    /// True when this client has at least one fallback leg configured behind the primary
+    /// endpoint, allowing background read-ahead primes on leg 0 to be bounded and preempted
+    /// so a stalled primary cannot block failover.
+    fn has_fallbacks(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,5 +121,10 @@ pub trait ModelManager: Send + Sync {
     /// Forget an endpoint added with [`ModelManager::add_endpoint`].
     async fn remove_endpoint(&self, _name: &str) -> Result<()> {
         anyhow::bail!("This model manager does not keep endpoints.")
+    }
+    /// Human-readable degradation notice from the active model client (such as rejected
+    /// credentials or active fallback serving), or `None` when nominal.
+    fn health_notice(&self) -> Option<String> {
+        None
     }
 }

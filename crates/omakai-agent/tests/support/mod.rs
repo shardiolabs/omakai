@@ -38,6 +38,7 @@ pub enum Step {
 pub struct Model {
     pub script: Mutex<VecDeque<Step>>,
     pub requests: Mutex<Vec<ChatRequest>>,
+    pub has_fallbacks: std::sync::atomic::AtomicBool,
 }
 
 impl Model {
@@ -64,6 +65,10 @@ pub fn wire(r: &ChatRequest) -> String {
 
 #[async_trait]
 impl ModelClient for Model {
+    fn has_fallbacks(&self) -> bool {
+        self.has_fallbacks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     async fn chat(
         &self,
         request: ChatRequest,

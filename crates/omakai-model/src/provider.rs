@@ -38,6 +38,22 @@ impl KeySource {
             KeySource::File(path) => read_key_file(path).map(Some),
         }
     }
+
+    /// Resolve a configured credential strictly, failing if a named environment variable
+    /// or key file is missing or empty. Used across multi-endpoint fallback chains so an
+    /// unset credential never sends an unauthenticated prompt to a remote server.
+    pub fn read_strict(&self) -> Result<Option<String>> {
+        match self {
+            KeySource::None => Ok(None),
+            KeySource::Env(name) => {
+                let key = std::env::var(name).ok().filter(|k| !k.is_empty()).ok_or_else(|| {
+                    anyhow!("the environment variable {name} holds no API key")
+                })?;
+                Ok(Some(key))
+            }
+            KeySource::File(path) => read_key_file(path).map(Some),
+        }
+    }
 }
 
 /// An API key file: the bare key, JSON with an `api_key` field, or a `key: value` file
@@ -71,9 +87,21 @@ fn read_key_file_in(path: &Path, home: &Path) -> Result<String> {
     Ok(key)
 }
 
+/// One resolved fallback leg for an endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FallbackTarget {
+    pub name: String,
+    pub base_url: String,
+    pub key: KeySource,
+    pub model: String,
+    pub context_tokens: u32,
+    pub is_local: bool,
+}
+
 /// How to reach a model that is serving.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Serving {
+    pub name: String,
     pub base_url: String,
     pub key: KeySource,
     /// Sent as `model` in chat requests.
@@ -81,6 +109,10 @@ pub struct Serving {
     pub context_tokens: u32,
     /// `local` or `cloud`.
     pub location: String,
+    pub fallbacks: Vec<FallbackTarget>,
+    pub skipped_fallbacks: Vec<String>,
+    pub first_token_timeout_secs: Option<u64>,
+    pub breaker_failures: Option<u32>,
 }
 
 /// A model that holds memory now.

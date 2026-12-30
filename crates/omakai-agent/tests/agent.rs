@@ -493,6 +493,9 @@ async fn space_context_goes_in_the_new_user_message_and_keeps_the_prefix_stable(
     let reqs = h.model.requests();
     assert_eq!(reqs.len(), 6);
     let (primed, turns): (Vec<_>, Vec<_>) = reqs.iter().enumerate().partition(|(n, _)| *n == 3);
+    assert!(primed[0].1.prime_only);
+    assert_eq!(primed[0].1.session_key.as_deref(), Some(t.session.as_str()));
+    assert!(turns.iter().all(|(_, r)| !r.prime_only && r.session_key.as_deref() == Some(t.session.as_str())));
     let wires: Vec<String> = turns.iter().map(|(_, r)| wire(r)).collect();
     for (n, pair) in wires.windows(2).enumerate() {
         assert!(pair[1].as_bytes().starts_with(pair[0].as_bytes()), "request {} does not start with request {n}", n + 1);
@@ -1058,6 +1061,295 @@ async fn slow_reader_receives_all_streamed_deltas_without_drops_and_releases_mod
     assert_eq!(got.len(), expected.len());
     assert_eq!(got, expected);
     assert!(matches!(r1, Reply::Turn { text, stopped: StopReason::Done, .. } if text == expected));
+}
+
+#[tokio::test]
+async fn real_turn_immediately_cancels_in_flight_stalled_prime_and_acquires_model_slot() {
+    let h = std::sync::Arc::new(harness(Opts::default()));
+    h.model
+        .has_fallbacks
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    h.model.push(vec![
+        Step::Say("turn-1"),
+        Step::Hang, // in-flight fallback-chain background prime hangs until preempted!
+        Step::Say("turn-2"),
+    ]);
+
+    let t1 = h.turn(None, "first question").await;
+    assert_eq!(t1.text, "turn-1");
+
+    let h_prime = h.clone();
+    let sid = t1.session.clone();
+    let prime_task = tokio::spawn(async move {
+        h_prime.agent.prime(Some(&sid), std::time::Duration::ZERO).await
+    });
+
+    // Wait until background `prime()` has acquired `model_slot` and entered `ModelClient::chat`.
+    while h.model.requests().len() < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(h.model.requests()[1].prime_only);
+
+    // Starting Turn 2 must immediately cancel the hung `prime()` via `prime_cancel`,
+    // release `model_slot`, and complete Turn 2 without hanging.
+    let t2 = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        h.turn(Some(&t1.session), "second question"),
+    )
+    .await
+    .expect("real turn must preempt stalled prime without hanging");
+    assert_eq!(t2.text, "turn-2");
+    prime_task.await.unwrap().expect("cancelled prime returns Ok(()) cleanly");
+}
+
+#[tokio::test]
+async fn prime_waits_on_single_endpoint_but_preempts_when_client_has_fallbacks() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::{ActiveModel, RecipeInfo};
+    use omakai_core::{
+        ChatOutcome, ChatRequest, Message, ModelClient, ModelEvent, ModelManager, SwitchProgress, Usage,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{Notify, mpsc};
+
+    struct PrimeBehaviorModel {
+        has_fallbacks: bool,
+        prime_started: Arc<Notify>,
+        release_prime: Arc<Notify>,
+        prime_cancelled: Arc<AtomicBool>,
+        prime_completed: Arc<AtomicBool>,
+        turn_started: Arc<AtomicBool>,
+        turn_reply: &'static str,
+    }
+
+    #[async_trait]
+    impl ModelClient for PrimeBehaviorModel {
+        fn has_fallbacks(&self) -> bool {
+            self.has_fallbacks
+        }
+
+        async fn chat(
+            &self,
+            request: ChatRequest,
+            _events: mpsc::Sender<ModelEvent>,
+            cancel: CancellationToken,
+        ) -> anyhow::Result<ChatOutcome> {
+            if request.prime_only {
+                self.prime_started.notify_waiters();
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        self.prime_cancelled.store(true, Ordering::SeqCst);
+                        anyhow::bail!("the model call was cancelled");
+                    }
+                    _ = self.release_prime.notified() => {
+                        self.prime_completed.store(true, Ordering::SeqCst);
+                        return Ok(ChatOutcome {
+                            message: Message::assistant("", vec![]),
+                            usage: Usage::default(),
+                            finish_reason: "stop".into(),
+                        });
+                    }
+                }
+            }
+            self.turn_started.store(true, Ordering::SeqCst);
+            Ok(ChatOutcome {
+                message: Message::assistant(self.turn_reply, vec![]),
+                usage: Usage::default(),
+                finish_reason: "stop".into(),
+            })
+        }
+    }
+
+    struct PrimeBehaviorManager(Arc<PrimeBehaviorModel>);
+
+    #[async_trait]
+    impl ModelManager for PrimeBehaviorManager {
+        async fn list(&self) -> anyhow::Result<Vec<RecipeInfo>> {
+            Ok(vec![])
+        }
+        async fn active(&self) -> Option<ActiveModel> {
+            Some(ActiveModel {
+                recipe: "local-test".into(),
+                model: "local-test".into(),
+                context_tokens: 32768,
+                location: "local".into(),
+            })
+        }
+        async fn client(&self) -> anyhow::Result<Arc<dyn ModelClient>> {
+            Ok(self.0.clone())
+        }
+        async fn use_recipe(&self, _: &str, _: mpsc::Sender<SwitchProgress>) -> anyhow::Result<ActiveModel> {
+            anyhow::bail!("unused")
+        }
+        async fn stop(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn add(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let make_agent = |has_fallbacks: bool, turn_reply: &'static str| {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+        let prime_started = Arc::new(Notify::new());
+        let release_prime = Arc::new(Notify::new());
+        let prime_cancelled = Arc::new(AtomicBool::new(false));
+        let prime_completed = Arc::new(AtomicBool::new(false));
+        let turn_started = Arc::new(AtomicBool::new(false));
+        let model = Arc::new(PrimeBehaviorModel {
+            has_fallbacks,
+            prime_started: prime_started.clone(),
+            release_prime: release_prime.clone(),
+            prime_cancelled: prime_cancelled.clone(),
+            prime_completed: prime_completed.clone(),
+            turn_started: turn_started.clone(),
+            turn_reply,
+        });
+        let mut config = Config::default();
+        config.agent.warm_up = true;
+        let agent = Arc::new(Agent::new(AgentDeps {
+            config,
+            store,
+            models: Arc::new(PrimeBehaviorManager(model)),
+            core_tools: vec![],
+            deferred: vec![],
+            skills: Skills::new(&[]),
+            approver: Arc::new(FakeApprover::default()),
+            hints: None,
+            context: Arc::new(|| Box::pin(async { "date".into() })),
+            space_context: None,
+        }));
+        (
+            dir,
+            agent,
+            prime_started,
+            release_prime,
+            prime_cancelled,
+            prime_completed,
+            turn_started,
+        )
+    };
+
+    // (a) Single-leg local client (`has_fallbacks == false`): an arriving turn does NOT
+    // cancel an in-flight `prime()` and waits on `model_slot` for the prime to finish.
+    {
+        let (
+            _dir,
+            agent,
+            prime_started,
+            release_prime,
+            prime_cancelled,
+            prime_completed,
+            turn_started,
+        ) = make_agent(false, "single-leg-ok");
+
+        let prime_waiter = prime_started.notified();
+        let prime_agent = agent.clone();
+        let prime_task = tokio::spawn(async move {
+            prime_agent.prime(None, std::time::Duration::ZERO).await
+        });
+        prime_waiter.await;
+
+        let turn_agent = agent.clone();
+        let turn_task = tokio::spawn(async move {
+            let (tx, _rx) = mpsc::channel(64);
+            turn_agent
+                .run_turn(
+                    omakai_core::proto::PromptParams {
+                        session: None,
+                        text: "hello single".into(),
+                        images: vec![],
+                        audio: vec![],
+                        audio_path: None,
+                        cwd: None,
+                        space: None,
+                        unattended: None,
+                        asking: None,
+                    },
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            !prime_cancelled.load(Ordering::SeqCst),
+            "single-leg prime must never be cancelled mid-flight"
+        );
+        assert!(
+            !turn_started.load(Ordering::SeqCst),
+            "turn must wait on model_slot while single-leg prime finishes"
+        );
+
+        release_prime.notify_waiters();
+        prime_task.await.unwrap().unwrap();
+        assert!(prime_completed.load(Ordering::SeqCst));
+        assert!(!prime_cancelled.load(Ordering::SeqCst));
+
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(2), turn_task)
+            .await
+            .expect("turn must proceed once single-leg prime completes")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply, Reply::Turn { ref text, .. } if text == "single-leg-ok"));
+    }
+
+    // (b) Multi-leg fallback client (`has_fallbacks == true`): a stalled primary `prime()`
+    // IS preempted immediately when a real turn arrives so failover is never blocked.
+    {
+        let (
+            _dir,
+            agent,
+            prime_started,
+            _release_prime,
+            prime_cancelled,
+            prime_completed,
+            turn_started,
+        ) = make_agent(true, "fallback-leg-ok");
+
+        let prime_waiter = prime_started.notified();
+        let prime_agent = agent.clone();
+        let prime_task = tokio::spawn(async move {
+            prime_agent.prime(None, std::time::Duration::ZERO).await
+        });
+        prime_waiter.await;
+
+        let (tx, _rx) = mpsc::channel(64);
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            agent.run_turn(
+                omakai_core::proto::PromptParams {
+                    session: None,
+                    text: "hello fallback".into(),
+                    images: vec![],
+                    audio: vec![],
+                    audio_path: None,
+                    cwd: None,
+                    space: None,
+                    unattended: None,
+                    asking: None,
+                },
+                tx,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("turn must preempt stalled fallback prime without hanging")
+        .unwrap();
+
+        assert!(
+            prime_cancelled.load(Ordering::SeqCst),
+            "multi-leg stalled prime must be preempted by arriving turn"
+        );
+        assert!(!prime_completed.load(Ordering::SeqCst));
+        assert!(turn_started.load(Ordering::SeqCst));
+        assert!(matches!(reply, Reply::Turn { ref text, .. } if text == "fallback-leg-ok"));
+        prime_task.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
