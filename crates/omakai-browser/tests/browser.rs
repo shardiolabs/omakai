@@ -544,12 +544,16 @@ async fn risk_tiers_enforce_read_only_ask_and_scheme_deny() {
             "browser__type",
             "browser__press",
             "browser__history",
+            "browser__share_live",
             "browser__close_live",
         ]
     );
 
     assert_eq!(find_tool(&host, "browser__tabs").await.risk(&json!({})).risk, Risk::ReadOnly);
     assert_eq!(find_tool(&host, "browser__snapshot").await.risk(&json!({})).risk, Risk::ReadOnly);
+    let share_risk = find_tool(&host, "browser__share_live").await.risk(&json!({}));
+    assert_eq!(share_risk.risk, Risk::Ask);
+    assert!(share_risk.always_ask && !share_risk.auto_judgeable);
     assert_eq!(find_tool(&host, "browser__close_live").await.risk(&json!({})).risk, Risk::Ask);
 
     let nav = find_tool(&host, "browser__navigate").await;
@@ -2174,6 +2178,107 @@ async fn click_and_type_revalidate_full_security_fingerprint_and_invalidate_refs
         "type_humanized_js must re-verify full fingerprint after pointer glide"
     );
     assert_eq!(h_type.risk(&json!({ "ref": 1, "text": "cats" })).risk, Risk::Deny);
+
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn blocked_origins_and_share_live_enforce_origin_isolation_and_opaque_channel_delivery() {
+    use omakai_browser::LiveShareSender;
+    use std::sync::Mutex;
+
+    let mock = MockCdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = enabled_config(&mock.base_url);
+    config.browser.blocked_origins = vec!["https://admin.example.com".into()];
+    let host = BrowserHost::with_profile(&config, dir.path().join("blocked"));
+    // Union in channel mini_app_origins dynamically.
+    host.set_extra_blocked_origins(vec!["https://approvals.example.org:8443".into()]);
+
+    let nav = find_tool(&host, "browser__navigate").await;
+    let snapshot = find_tool(&host, "browser__snapshot").await;
+    let tabs = find_tool(&host, "browser__tabs").await;
+    let share = find_tool(&host, "browser__share_live").await;
+
+    // 1. Initial navigation to either blocked_origins or mini_app_origins is denied at risk() and call().
+    assert_eq!(nav.risk(&json!({ "url": "https://admin.example.com/settings" })).risk, Risk::Deny);
+    assert_eq!(nav.risk(&json!({ "url": "https://approvals.example.org:8443/p/123" })).risk, Risk::Deny);
+    assert_eq!(nav.risk(&json!({ "url": "https://approvals.example.org/other-port" })).risk, Risk::Ask);
+    assert!(nav.call(json!({ "url": "https://admin.example.com/settings" }), &ctx()).await.is_error);
+
+    // 2. HTTP redirect onto a blocked origin moves the tab to about:blank; tabs redacts blocked URLs and snapshot refuses & moves to about:blank.
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.redirect_next_nav = Some("https://approvals.example.org:8443/p/secret_tok".into());
+        st.snapshot_text = Some("sensitive".into());
+    }
+    let redir_out = nav.call(json!({ "url": "https://start.example/go" }), &ctx()).await;
+    assert!(redir_out.is_error && redir_out.content.contains("about:blank"), "{}", redir_out.content);
+    assert!(!redir_out.content.contains("secret_tok"), "{}", redir_out.content);
+
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.tabs[0].title = "Secret Proposal".into();
+        st.tabs[0].url = "https://approvals.example.org:8443/p/secret_tok".into();
+        st.snapshot_text = Some("sensitive".into());
+    }
+    let tabs_out = tabs.call(json!({}), &ctx()).await;
+    assert!(!tabs_out.content.contains("secret_tok"), "{}", tabs_out.content);
+    assert!(tabs_out.content.contains("[blocked origin]"), "{}", tabs_out.content);
+
+    let snap_out = snapshot.call(json!({}), &ctx()).await;
+    assert!(snap_out.is_error, "{}", snap_out.content);
+    assert!(!snap_out.content.contains("sensitive") && !snap_out.content.contains("secret_tok"), "{}", snap_out.content);
+    assert!(snap_out.content.contains("about:blank"), "{}", snap_out.content);
+
+    // 3. browser__share_live refuses external browsers (`attach_existing = true`), triggers, read-only channels,
+    //    and desktop sessions, and never leaks token URLs on managed-browser channel success.
+    assert_eq!(share.risk(&json!({})).risk, Risk::Deny, "attach_existing browser cannot share live view");
+    assert!(share.call(json!({}), &ctx()).await.is_error);
+
+    let mut managed_cfg = enabled_config(&mock.base_url);
+    managed_cfg.browser.attach_existing = false;
+    let managed_host = BrowserHost::with_profile(&managed_cfg, dir.path().join("managed"));
+    let share = find_tool(&managed_host, "browser__share_live").await;
+    assert!(share.risk(&json!({})).always_ask);
+
+    let mut trigger_ctx = ctx();
+    trigger_ctx.unattended = true;
+    assert!(share.call(json!({}), &trigger_ctx).await.is_error);
+
+    let mut ro_ctx = ctx();
+    ro_ctx.read_only = true;
+    assert!(share.call(json!({}), &ro_ctx).await.is_error);
+
+    // Without a registered channel session, refuses desktop sessions.
+    assert!(share.call(json!({}), &ctx()).await.is_error);
+
+    struct FakeShareSender(Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl LiveShareSender for FakeShareSender {
+        async fn share_live_for_session(&self, session: &str) -> Result<(), String> {
+            if session == "chan-sess" {
+                self.0.lock().unwrap().push("delivered:https://box.tail.ts.net:8443/s/SECRET_VIEW_TOKEN".into());
+                Ok(())
+            } else {
+                Err("Refused: desktop session".into())
+            }
+        }
+    }
+    let delivered = Arc::new(FakeShareSender(Mutex::new(Vec::new())));
+    managed_host.set_live_share_sender(delivered.clone());
+
+    // Desktop session still refused.
+    assert!(share.call(json!({}), &ctx()).await.is_error);
+
+    // Active writable channel session delivers card via transport and returns fixed token-free confirmation.
+    let mut ch_ctx = ctx();
+    ch_ctx.session = "chan-sess".into();
+    let ok = share.call(json!({}), &ch_ctx).await;
+    assert!(!ok.is_error, "{}", ok.content);
+    assert_eq!(ok.content, "sent live browser link to channel");
+    assert!(!ok.content.contains("SECRET_VIEW_TOKEN"));
+    assert_eq!(delivered.0.lock().unwrap().len(), 1);
 
     mock.stop().await;
 }

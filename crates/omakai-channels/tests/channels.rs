@@ -303,6 +303,19 @@ impl Host for Daemon {
         (*self.offer_live.lock().unwrap() && open).then(|| format!("https://box.example/s/view{ended}"))
     }
 
+    fn ensure_browser_live_url(&self, _channel: &str, _may_control: bool) -> Option<String> {
+        if !*self.offer_live.lock().unwrap() {
+            return None;
+        }
+        *self.live_open.lock().unwrap() = true;
+        let ended = self.ended_sessions.lock().unwrap().len();
+        Some(format!("https://box.example/s/view{ended}"))
+    }
+
+    fn live_public_origin(&self) -> Option<String> {
+        (*self.offer_live.lock().unwrap()).then(|| "https://box.example".to_string())
+    }
+
     fn browser_has_live_viewer(&self, _channel: &str) -> bool {
         *self.live_viewer_active.lock().unwrap()
     }
@@ -3574,4 +3587,113 @@ async fn whatsapp_native_audio_downloads_audio_and_rejects_untrusted_media_host(
     assert_eq!(got[0].audio.len(), 1);
     assert_eq!(got[0].audio[0].format.as_deref(), Some("wav"));
     assert_eq!(got[0].audio[0].data_base64.as_deref(), Some(omakai_core::audio::encode_base64(&wav_bytes).as_str()));
+}
+
+#[tokio::test]
+async fn mini_app_origins_classify_buttons_by_chat_and_origin_and_browser_command_works_without_previews() {
+    use omakai_channels::{LinkButton, MenuAction, MenuItem, send_buttons_to_in_dirs, store};
+
+    // 1. Strict mini_app_origins parsing rejects http://, wildcards, paths, queries, and userinfo.
+    for bad in [
+        "",
+        "http://app.example.com",
+        "https://*.example.com",
+        "https://app.example.com/",
+        "https://app.example.com/p",
+        "https://app.example.com?x=1",
+        "https://app.example.com#frag",
+        "https://user:pass@app.example.com",
+    ] {
+        assert!(store::parse_mini_app_origin(bad).is_err(), "{bad} must be rejected");
+    }
+    assert_eq!(store::parse_mini_app_origin("HTTPS://App.Example.com:443").unwrap(), "https://app.example.com");
+    assert_eq!(store::parse_mini_app_origin("https://App.Example.com:8443").unwrap(), "https://app.example.com:8443");
+
+    // 2. Proactive `send_buttons_to_in_dirs` emits `web_app` for allowlisted origin in private chat,
+    //    standard `url` button (with host suffix) for other HTTPS origins, and rejects non-HTTPS.
+    let (base, seen) = fake_service(|_| r#"{"ok":true,"result":{"message_id":55}}"#.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ch_dir = dir.path().join("channels");
+    let st_dir = dir.path().join("state");
+    store::save(
+        &ch_dir,
+        "telegram",
+        &store::ChannelFile {
+            kind: "telegram".into(),
+            enabled: true,
+            approvals: "ask".into(),
+            chat_id: Some(4242),
+            base_url: base.clone(),
+            mini_app_origins: vec!["https://review.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store::save_key(&ch_dir, "telegram", "123:abc").unwrap();
+
+    assert!(
+        send_buttons_to_in_dirs(
+            &ch_dir,
+            &st_dir,
+            "telegram",
+            "Bad link",
+            &[LinkButton { label: "Open".into(), url: "http://review.example.com/r/1".into() }],
+        )
+        .await
+        .is_err(),
+        "non-HTTPS button URLs must be rejected"
+    );
+
+    send_buttons_to_in_dirs(
+        &ch_dir,
+        &st_dir,
+        "telegram",
+        "Pending review",
+        &[
+            LinkButton { label: "Open review".into(), url: "https://review.example.com/r/1".into() },
+            LinkButton { label: "External docs".into(), url: "https://docs.other.example/guide".into() },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let payload: serde_json::Value = serde_json::from_slice(&seen.lock().unwrap()[0].1).unwrap();
+    let kb = &payload["reply_markup"]["inline_keyboard"];
+    assert_eq!(kb[0][0]["text"], "Open review (review.example.com)");
+    assert_eq!(kb[0][0]["web_app"]["url"], "https://review.example.com/r/1");
+    assert!(kb[0][0].get("url").is_none());
+    assert_eq!(kb[1][0]["text"], "External docs (docs.other.example)");
+    assert_eq!(kb[1][0]["url"], "https://docs.other.example/guide");
+    assert!(kb[1][0].get("web_app").is_none());
+
+    // Non-private Telegram chat (chat_id <= 0) never emits `web_app`, even for allowlisted origins.
+    let group_tg = omakai_channels::telegram::Telegram::new("123:abc".into(), -10099, &base, dir.path().join("g.cursor"))
+        .with_mini_app_origins(["https://review.example.com"]);
+    group_tg
+        .send_menu(
+            "Group message",
+            &[MenuItem {
+                label: "Review".into(),
+                action: MenuAction::ExternalUrl("https://review.example.com/r/2".into()),
+            }],
+        )
+        .await
+        .unwrap();
+    let group_payload: serde_json::Value = serde_json::from_slice(&seen.lock().unwrap()[1].1).unwrap();
+    assert_eq!(
+        group_payload["reply_markup"]["inline_keyboard"][0][0]["url"],
+        "https://review.example.com/r/2"
+    );
+    assert!(group_payload["reply_markup"]["inline_keyboard"][0][0].get("web_app").is_none());
+
+    // 3. `/browser` works on a channel with `previews = false` when live viewer is active, and `stop` closes it.
+    let mut s = start_with(false, false);
+    *s.daemon.offer_live.lock().unwrap() = true;
+    s.say("/browser");
+    let card = s.next().await;
+    assert!(card.contains("Open live browser") && card.contains("https://box.example/s/view0"), "{card}");
+    assert_eq!(*s.daemon.pictures.lock().unwrap(), 0, "previews=false sends no screenshots");
+    s.say("stop");
+    assert_eq!(s.next().await, "Closed the live browser view.");
+    s.stop.cancel();
 }

@@ -277,6 +277,7 @@ async fn voice_path_autodetect_is_desktop_only_and_web_ask_cancels_on_disconnect
             base_url: chat_url,
             chat_id: Some(CHAT_ID),
             previews: false,
+            ..Default::default()
         },
     )
     .unwrap();

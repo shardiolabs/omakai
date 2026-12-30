@@ -913,6 +913,73 @@ impl LiveServer {
         self.shared.broadcast_meta();
     }
 
+    /// Canonical `https://host[:port]` origin of the live viewer server when an HTTPS public
+    /// URL is active (`--tailscale` or `live_public_url`).
+    pub(crate) fn public_origin(&self) -> Option<String> {
+        let base = lock(&self.shared.public).as_ref().map(|p| p.url.clone())?;
+        let parsed = reqwest::Url::parse(&base).ok()?;
+        if parsed.scheme() != "https" {
+            return None;
+        }
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        Some(match parsed.port() {
+            Some(port) if port != 443 => format!("https://{host}:{port}"),
+            _ => format!("https://{host}"),
+        })
+    }
+
+    /// Mint or reuse a `/s/<token>` viewer URL for `owner` on demand (e.g. `/browser` while
+    /// idle or `browser__share_live` when `previews = false`). Returns `None` when using an
+    /// external browser or when no public URL is active.
+    pub(crate) fn ensure_viewer_url(&self, owner: &str, may_control: bool) -> Option<String> {
+        if self.shared.cdp.uses_external_browser() {
+            return None;
+        }
+        let base = lock(&self.shared.public).as_ref().map(|p| p.url.clone())?;
+        self.shared.close_idle_sessions(Some(owner));
+        let now = Instant::now();
+        let mut turns = lock(&self.shared.turns);
+        if self.shared.stop.is_cancelled() {
+            return None;
+        }
+        let idx = match turns
+            .iter()
+            .position(|t| t.owner == owner && t.alive() && t.link.as_ref().is_none_or(|l| l.expires_at > now))
+        {
+            Some(at) => {
+                turns[at].may_control = may_control;
+                at
+            }
+            None => {
+                turns.retain(|t| t.owner != owner);
+                turns.push(LiveTurn {
+                    owner: owner.to_string(),
+                    cancel: None,
+                    may_control,
+                    link: None,
+                    viewer_until: None,
+                });
+                turns.len() - 1
+            }
+        };
+        let turn = &mut turns[idx];
+        let token = match &turn.link {
+            Some(link) if link.expires_at > now => {
+                let tok = link.token.clone();
+                if let Some(l) = turn.link.as_mut() {
+                    l.expires_at = extended_expiry(l.created_at, now);
+                }
+                tok
+            }
+            _ => {
+                let token = new_token()?;
+                turn.link = Some(Link { token: token.clone(), created_at: now, expires_at: now + TOKEN_TTL });
+                token
+            }
+        };
+        Some(format!("{base}/s/{token}"))
+    }
+
     /// The link for the channel's conversation: the same one while it lasts, a new one once
     /// it ran out or the conversation ended. Nothing when the channel has no session, when
     /// the browser is not one Omakai launched, or when the public address is not known (yet).

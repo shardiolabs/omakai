@@ -182,6 +182,40 @@ fn adopt_channel_sessions(store: &omakai_agent::Store) {
 /// to the daemon's local credential vault without adding a crate dependency between them.
 struct VaultLoginProvider(Arc<omakai_vault::Vault>);
 
+struct DaemonLiveShareSender {
+    hub: Arc<Hub>,
+    browser: Arc<omakai_browser::BrowserHost>,
+    daemon: std::sync::Weak<Daemon>,
+}
+
+#[async_trait::async_trait]
+impl omakai_browser::LiveShareSender for DaemonLiveShareSender {
+    async fn share_live_for_session(&self, session: &str) -> std::result::Result<(), String> {
+        let Some(daemon) = self.daemon.upgrade() else {
+            return Err("Omakai is shutting down.".into());
+        };
+        let Some(channel) = self.hub.active_channel_for_session(session) else {
+            return Err("Refused: browser__share_live is only available in a channel conversation, not a desktop or trigger session.".into());
+        };
+        let Some(channels) = daemon.channels() else {
+            return Err("Channels are unavailable.".into());
+        };
+        if channels.channel_approvals(&channel).as_deref() == Some("read-only") {
+            return Err(
+                "Not run: this channel is read-only, so it cannot share an interactive live browser link. Send /browser in the chat for a watch-only view."
+                    .into(),
+            );
+        }
+        let Some(url) = self.browser.ensure_live_url(&channel, true) else {
+            return Err(
+                "Live browser view is off. Enable [browser] in config.toml and start `omakaid --tailscale` (or set `live_public_url`)."
+                    .into(),
+            );
+        };
+        channels.send_live_browser_card(&channel, &url).await
+    }
+}
+
 #[async_trait::async_trait]
 impl omakai_browser::LoginProvider for VaultLoginProvider {
     fn check_login(
@@ -248,6 +282,9 @@ pub async fn build(mut config: Config) -> Result<Built> {
         .enabled
         .then(|| Arc::new(VaultLoginProvider(vault_store.clone())) as Arc<dyn omakai_browser::LoginProvider>);
     let browser = omakai_browser::BrowserHost::new_with_logins(&config, login_provider);
+    browser.set_extra_blocked_origins(omakai_channels::store::collect_all_mini_app_origins(
+        &omakai_channels::store::dir(),
+    ));
     browser.remove_stale_tailscale_rule();
     let skills = omakai_skills::Skills::from_config_for_profile(&config, profile)?;
     // What the model sees. The daemon keeps the unfiltered source for `omakai skill`.
@@ -472,6 +509,11 @@ pub async fn build(mut config: Config) -> Result<Built> {
     if let Some(channels) = daemon.channels() {
         self_tools.set_channels(channels);
     }
+    browser.set_live_share_sender(Arc::new(DaemonLiveShareSender {
+        hub: hub.clone(),
+        browser: browser.clone(),
+        daemon: Arc::downgrade(&daemon),
+    }));
     if config.computer.enabled && config.computer.remote_view {
         browser.set_desktop_provider(Arc::new(ComputerDesktopProvider {
             computer: computer.clone(),

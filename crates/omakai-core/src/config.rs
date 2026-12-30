@@ -461,6 +461,10 @@ pub struct BrowserConfig {
     /// the Tailscale user who owns this machine; a machine with no owner then gets no live view.
     #[serde(default)]
     pub live_allowed_users: Vec<String>,
+    /// Exact `http(s)://host[:port]` origins that `browser__*` agent tools are forbidden to
+    /// open, read, click, or type into (automatically unioned with all channels' `mini_app_origins`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_origins: Vec<String>,
 }
 
 impl Default for BrowserConfig {
@@ -481,6 +485,7 @@ impl Default for BrowserConfig {
             live_bind: String::new(),
             live_public_url: String::new(),
             live_allowed_users: Vec::new(),
+            blocked_origins: Vec::new(),
         }
     }
 }
@@ -778,21 +783,78 @@ impl Config {
 
     pub fn load_from(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).with_context(|| {
-                let hint = if toml::from_str::<Self>(&text)
-                    .err()
-                    .is_some_and(|e| e.to_string().contains("unknown field"))
-                {
-                    " (if you upgraded from an older release, rename any old model-runner table to `[keystone]` and run `omakai daemon restart`)"
-                } else {
-                    ""
-                };
-                format!("invalid config {}{hint}", path.display())
-            }),
+            Ok(text) => {
+                let cfg: Self = toml::from_str(&text).with_context(|| {
+                    let hint = if toml::from_str::<Self>(&text)
+                        .err()
+                        .is_some_and(|e| e.to_string().contains("unknown field"))
+                    {
+                        " (if you upgraded from an older release, rename any old model-runner table to `[keystone]` and run `omakai daemon restart`)"
+                    } else {
+                        ""
+                    };
+                    format!("invalid config {}{hint}", path.display())
+                })?;
+                for raw in &cfg.browser.blocked_origins {
+                    validate_exact_origin_syntax(raw)
+                        .with_context(|| format!("invalid [browser] blocked_origins entry in {}", path.display()))?;
+                }
+                Ok(cfg)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
         }
     }
+}
+
+fn validate_exact_origin_syntax(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("origin cannot be empty");
+    }
+    if trimmed.contains('*') || trimmed.chars().any(char::is_whitespace) {
+        anyhow::bail!("`{trimmed}` must be an exact origin without wildcards or whitespace");
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        anyhow::bail!("`{trimmed}` must start with https:// or http://");
+    };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        anyhow::bail!("`{trimmed}` must use https:// or http://");
+    }
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+        anyhow::bail!(
+            "`{trimmed}` must be scheme + host (+ optional port) only, with no path, query, fragment, or credentials"
+        );
+    }
+    let host_part = if let Some(bracketed) = rest.strip_prefix('[') {
+        let Some((v6, after)) = bracketed.split_once(']') else {
+            anyhow::bail!("`{trimmed}` has an unclosed IPv6 host");
+        };
+        if let Some(port) = after.strip_prefix(':') {
+            let p: u16 = port.parse().with_context(|| format!("invalid port in `{trimmed}`"))?;
+            if p == 0 {
+                anyhow::bail!("port in `{trimmed}` must be non-zero");
+            }
+        } else if !after.is_empty() {
+            anyhow::bail!("invalid authority in `{trimmed}`");
+        }
+        v6
+    } else if let Some((h, port)) = rest.rsplit_once(':') {
+        if h.contains(':') {
+            anyhow::bail!("IPv6 host in `{trimmed}` must be enclosed in brackets");
+        }
+        let p: u16 = port.parse().with_context(|| format!("invalid port in `{trimmed}`"))?;
+        if p == 0 {
+            anyhow::bail!("port in `{trimmed}` must be non-zero");
+        }
+        h
+    } else {
+        rest
+    };
+    if host_part.is_empty() {
+        anyhow::bail!("`{trimmed}` has no host");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

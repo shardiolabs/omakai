@@ -552,6 +552,12 @@ impl Hub {
         self.lock().channel_sessions.values().any(|ch| ch == channel)
     }
 
+    /// Channel name currently executing an active turn for `session`, or `None` for desktop,
+    /// trigger, subagent, or idle sessions.
+    pub fn active_channel_for_session(&self, session: &str) -> Option<String> {
+        self.lock().channel_sessions.get(session).cloned()
+    }
+
     /// True when ANY pending approval or secret prompt belongs to a session OTHER than `owner`
     /// (including local desktop turns, triggers, or another channel). Used to lock remote
     /// `/d/<token>/input` against cross-session UI approval hijacking.

@@ -11,7 +11,7 @@ mod tailscale;
 mod tools;
 mod ws;
 
-pub use cdp::{find_browser_binary, validate_navigation_url};
+pub use cdp::{find_browser_binary, parse_blocked_origin, validate_navigation_url};
 pub use live::{
     ApprovalProvider, ArtifactFile, ArtifactProvider, DesktopApproval, DesktopProvider,
     DesktopVoiceReply, LiveApproval, ModeProvider, SecretHandler, SecretSubmission,
@@ -23,7 +23,14 @@ use cdp::CdpClient;
 use live::LiveServer;
 use omakai_core::{Config, Tool, ToolProvider};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+
+/// Delivers an on-demand interactive `"Open live browser"` card directly to the channel
+/// owning `session` without ever returning the single-conversation `<token>` URL to the model.
+#[async_trait]
+pub trait LiveShareSender: Send + Sync {
+    async fn share_live_for_session(&self, session: &str) -> Result<(), String>;
+}
 
 /// Metadata returned when checking whether a vault `login` entry may be filled on a page
 /// (used at approval time without ever reading the secret).
@@ -69,6 +76,7 @@ pub struct BrowserHost {
     cdp: Arc<CdpClient>,
     tools: Vec<Arc<dyn Tool>>,
     live: Option<Arc<LiveServer>>,
+    live_share: Arc<RwLock<Option<Arc<dyn LiveShareSender>>>>,
     tailscale_marker: PathBuf,
 }
 
@@ -93,7 +101,12 @@ impl BrowserHost {
     ) -> Arc<Self> {
         let marker = tailscale::marker_path(&profile_dir);
         let cdp = Arc::new(CdpClient::new(config.browser.clone(), profile_dir));
-        let tools = if config.browser.enabled { tools::all_tools(cdp.clone(), logins) } else { vec![] };
+        let live_share: Arc<RwLock<Option<Arc<dyn LiveShareSender>>>> = Arc::new(RwLock::new(None));
+        let tools = if config.browser.enabled {
+            tools::all_tools(cdp.clone(), logins, live_share.clone())
+        } else {
+            vec![]
+        };
         let desktop_remote_view = config.computer.enabled && config.computer.remote_view;
         let live = if config.browser.enabled || config.vault.enabled || config.spaces.remote_view || desktop_remote_view {
             LiveServer::maybe_start(&config.browser, cdp.clone(), marker.clone())
@@ -108,6 +121,7 @@ impl BrowserHost {
             cdp,
             tools,
             live,
+            live_share,
             tailscale_marker: marker,
         })
     }
@@ -154,6 +168,31 @@ impl BrowserHost {
         if let Some(live) = &self.live {
             live.session_ended(channel);
         }
+    }
+
+    /// Update extra dynamically blocked origins (such as the union of all channels'
+    /// `mini_app_origins`) so `browser__*` tools never operate on them.
+    pub fn set_extra_blocked_origins(&self, origins: Vec<String>) {
+        self.cdp.set_extra_blocked_origins(origins);
+    }
+
+    /// Register the channel delivery callback used by `browser__share_live`.
+    pub fn set_live_share_sender(&self, sender: Arc<dyn LiveShareSender>) {
+        *self.live_share.write().unwrap_or_else(|p| p.into_inner()) = Some(sender);
+    }
+
+    /// Canonical `https://host[:port]` origin of the live viewer server when active.
+    pub fn live_public_origin(&self) -> Option<String> {
+        self.live.as_ref()?.public_origin()
+    }
+
+    /// Mint or reuse a `/s/<token>` viewer URL for `channel` on demand (`/browser` or
+    /// `browser__share_live`), even when continuous `previews` screenshots are off.
+    pub fn ensure_live_url(&self, channel: &str, may_control: bool) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        self.live.as_ref()?.ensure_viewer_url(channel, may_control)
     }
 
     /// The link to the live view for the channel's running turn, when the live view is on

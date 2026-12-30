@@ -179,6 +179,14 @@ impl omakai_channels::Host for ChannelHost {
         self.0.upgrade()?.parts.browser.live_url(channel)
     }
 
+    fn ensure_browser_live_url(&self, channel: &str, may_control: bool) -> Option<String> {
+        self.0.upgrade()?.parts.browser.ensure_live_url(channel, may_control)
+    }
+
+    fn live_public_origin(&self) -> Option<String> {
+        self.0.upgrade()?.parts.browser.live_public_origin()
+    }
+
     fn browser_has_live_viewer(&self, channel: &str) -> bool {
         self.0.upgrade().is_some_and(|d| d.parts.browser.has_live_viewer(channel))
     }
@@ -378,6 +386,11 @@ impl Daemon {
 
     /// Start the channels in `~/.config/omakai/channels`. Needs the tokio runtime.
     pub fn start_channels(&self) {
+        self.parts
+            .browser
+            .set_extra_blocked_origins(omakai_channels::store::collect_all_mini_app_origins(
+                &omakai_channels::store::dir(),
+            ));
         if let Some(channels) = self.channels.get() {
             channels.reload();
         }

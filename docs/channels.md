@@ -47,6 +47,7 @@ These work for every kind of channel:
 | `/new` or `/clear` | Starts a fresh conversation |
 | `/mode` | Shows how this channel asks. On a writable channel, `/mode ask`, `/mode auto`, or `/mode bypass` switches its approval mode and starts a fresh conversation (without editing `config.toml`). A `read-only` channel cannot be changed from chat; use `omakai channel approvals <name> <mode>` on the computer |
 | `/spaces` | Lists your [Spaces](spaces.md); pick one to list its artifacts. `/spaces <name>` goes straight to one. Opening an artifact from the chat needs `[spaces] remote_view`; see [below](#browsing-spaces-and-artifacts-spaces) |
+| `/browser` | Sends a scoped HTTPS live browser link (`/s/<token>`) when `[browser] enabled` and `--tailscale` (or `live_public_url`) are on, even when continuous screenshot `previews` are off |
 | `/screen` | Sends a scoped HTTPS live desktop and voice link (`/d/<token>`) when `[computer] enabled` and `remote_view` are on; see [below](#live-desktop-and-voice-screen) |
 
 A conversation left alone for four hours starts fresh by itself. Text messages, images (PNG, JPEG, WebP, or GIF under 10 MiB, with an optional caption; forwarded to a vision-capable model and treated as untrusted input so approvals stay protected), voice notes (transcribed locally with `superwhisper` by default, up to 10 MiB, or forwarded directly as `input_audio` WAV clips up to 25 MiB when `[voice] native_audio = true` is set for native-audio models such as Fish Audio Realtime1-Mini Thinker; with `[voice.tts]` enabled and `reply_on_voice = true`, Omakai also sends a synthesized OGG/Opus voice reply — see [Voice and Fish Audio](voice.md)), and WhatsApp emoji reactions are read (reacting to an approval question answers that prompt; reacting to a regular message passes the reaction into the conversation; removing a reaction is ignored). While Omakai works on a message, the chat shows it as typing. The mark rests while a question to you or a request for a secret waits, and ends with the answer.
@@ -86,9 +87,9 @@ A picture is one moment. To watch Omakai's browser as it works from your phone, 
 omakaid --tailscale
 ```
 
-Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by default and needs `previews = true` on the channel. Omakai listens on this machine only (`127.0.0.1:18443`) and runs `tailscale serve --bg --https=8443` in front of it, so the page is reachable from your tailnet over HTTPS and never from the internet (Omakai does not use `tailscale funnel`). If Tailscale refuses, run `sudo tailscale set --operator=$USER` once. The rule is removed when the daemon stops. After a crash, the next start of `omakaid` turns off the rule on the port the last run recorded; to do it yourself, run `tailscale serve --https=8443 off`.
+Or set `tailscale = true` under `[browser]` in `config.toml`. It is off by default. Omakai listens on this machine only (`127.0.0.1:18443`) and runs `tailscale serve --bg --https=8443` in front of it, so the page is reachable from your tailnet over HTTPS and never from the internet (Omakai does not use `tailscale funnel`). If Tailscale refuses, run `sudo tailscale set --operator=$USER` once. The rule is removed when the daemon stops. After a crash, the next start of `omakaid` turns off the rule on the port the last run recorded; to do it yourself, run `tailscale serve --https=8443 off`.
 
-- Each picture carries the link: an **Open browser** button on Telegram, a line under the picture on WhatsApp. While you have the page open, Omakai sends no pictures; when you close it, they come again.
+- Send `/browser` in the chat at any time (even with `previews = false`) to get an **Open live browser** button on Telegram or a link on WhatsApp, or let the assistant ask to send one via `browser__share_live` (which always asks for approval, is refused on `read-only` channels, desktop sessions, and triggers, and never exposes the viewer token to the model). When `previews = true`, each picture also carries the link, and while you have the page open Omakai sends no pictures.
 - **Take control** makes Omakai wait while you tap, scroll and type on the page yourself; **Resume agent** hands it back. Control also goes back by itself when the request ends, or two minutes after you close the page. What you type goes to the browser only: not to the model, not to a log.
 - **Approvals and mode.** On a writable channel, the live view header lets you switch the approval mode (`Ask`, `Auto`, or `Bypass`, without editing `config.toml`), and any pending approval for that channel appears above the dock with **Allow** (with an Allow/Always dropdown when Always is permitted) and **Deny**.
 - **Stop task** (shown as **Close** once a request finishes) stops any running request, ends the live view, and closes the viewer window when the browser allows it.
@@ -153,6 +154,7 @@ omakai channel approvals whatsapp auto        let the decision model answer plai
 omakai channel approvals whatsapp bypass      make changes without asking
 omakai channel approvals whatsapp read-only   answer questions only; refuse every change
 omakai channel send whatsapp "Backup done"    send a message to the channel's own chat
+omakai channel send telegram "Review request" --button-label "Open review" --button-url https://app.example.com/r/1
 omakai channel send whatsapp --image <path> "<caption>"   send a PNG, JPEG or WebP picture (WebP is converted to JPEG when `magick` is installed)
 omakai channel send whatsapp --file <path> "<caption>"    send any file as it is, up to 50 MiB
 omakai channel remove whatsapp      disconnect and delete the key
@@ -174,7 +176,10 @@ new_session_after_hours = 4
 chat_id = 123456789            # telegram only, and required there
 base_url = ""                  # another address for the service; empty for its own
 previews = true                # send a picture of the page while Omakai works in the browser; left out means off
+mini_app_origins = ["https://app.example.com"] # telegram only: exact https://host[:port] origins that open as Mini Apps in private chats
 ```
+
+On Telegram, inline URL buttons sent with `omakai channel send --button-label ... --button-url ...` (up to three buttons, HTTPS only; assistant reply prose is never auto-converted into buttons) always display the destination host in the button label when cross-origin. In private chats (`chat_id > 0`), URLs matching the daemon's own live viewer origin or `mini_app_origins` open as native Telegram Mini Apps (`web_app`); any other HTTPS URL opens as a standard Telegram `"url"` button with Telegram's domain confirmation prompt. Every origin listed in any channel's `mini_app_origins` is automatically added to `[browser] blocked_origins`, so `browser__*` agent tools cannot open or operate on those origins in Omakai's browser.
 
 After editing it by hand, run `omakai skill reload`, which re-reads channels too.
 

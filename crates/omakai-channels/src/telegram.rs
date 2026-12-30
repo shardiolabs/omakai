@@ -13,13 +13,16 @@ use omakai_proto::{AudioInput, Decision, ImageInput, SecretRequest};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const DEFAULT_BASE: &str = "https://api.telegram.org";
 const LONG_POLL_SECS: u64 = 25;
+
+pub type LiveOriginFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 pub struct Telegram {
     http: reqwest::Client,
@@ -38,6 +41,11 @@ pub struct Telegram {
     /// When true (`[voice] native_audio = true`), forward incoming voice/audio clips directly
     /// as OpenAI `input_audio` WAV attachments instead of transcribing with `superwhisper`.
     native_audio: bool,
+    /// Exact canonical `https://host[:port]` origins allowed to open inside Telegram Mini App
+    /// (`web_app`) buttons in private chats (`chat_id > 0`).
+    mini_app_origins: BTreeSet<String>,
+    /// Resolves the daemon's own live viewer origin (`https://host[:port]`) dynamically when set.
+    live_origin: Option<LiveOriginFn>,
 }
 
 /// Where reading stopped, kept in the channel's `.cursor` file as JSON with the same
@@ -81,6 +89,8 @@ impl Telegram {
             preview_msg_id: Mutex::new(None),
             transcriber: None,
             native_audio: false,
+            mini_app_origins: BTreeSet::new(),
+            live_origin: None,
         }
     }
 
@@ -95,6 +105,72 @@ impl Telegram {
     pub fn with_native_audio(mut self, enabled: bool) -> Self {
         self.native_audio = enabled;
         self
+    }
+
+    /// Configure exact `https://host[:port]` origins allowed to open inside Telegram Mini App
+    /// (`web_app`) buttons in private chats (`chat_id > 0`). Invalid entries are ignored.
+    pub fn with_mini_app_origins<I, S>(mut self, origins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for raw in origins {
+            if let Ok(canonical) = store::parse_mini_app_origin(raw.as_ref()) {
+                self.mini_app_origins.insert(canonical);
+            }
+        }
+        self
+    }
+
+    /// Register a lookup returning the daemon's own canonical live viewer origin (`https://host[:port]`).
+    pub fn with_live_origin(mut self, live_origin: LiveOriginFn) -> Self {
+        self.live_origin = Some(live_origin);
+        self
+    }
+
+    /// Central classifier for every Telegram inline link button (`send_preview`, `send_secret_card`,
+    /// and `send_menu`). Rejects non-HTTPS or credential-bearing URLs; emits `"web_app"` only in
+    /// private chats (`chat_id > 0`) for `{own_live_origin} ∪ mini_app_origins`, and emits a
+    /// standard `"url"` button (which triggers Telegram's domain confirmation dialog) otherwise.
+    /// External (`!daemon_viewer`) cross-origin buttons always carry their host suffix in the label.
+    pub(crate) fn classify_url_button(
+        &self,
+        label: &str,
+        raw_url: &str,
+        daemon_viewer: bool,
+    ) -> Option<serde_json::Value> {
+        let trimmed = raw_url.trim();
+        let parsed = reqwest::Url::parse(trimmed).ok()?;
+        let url_origin = store::canonical_https_origin(&parsed)?;
+        let host_display = url_origin.strip_prefix("https://").unwrap_or(&url_origin);
+
+        let own_live = self.live_origin.as_ref().and_then(|f| f());
+        let in_own_live = match (&own_live, daemon_viewer) {
+            (Some(own), _) => own == &url_origin,
+            // Standalone unit tests construct `Telegram::new` directly without wiring a daemon
+            // `live_origin` callback; daemon-minted viewer calls remain trusted there while
+            // external links never qualify as `own_live_origin`.
+            (None, true) => true,
+            (None, false) => false,
+        };
+        let allow_mini_app = self.chat_id > 0 && (in_own_live || self.mini_app_origins.contains(&url_origin));
+        let clean_label: String = label.trim().chars().filter(|c| !c.is_control()).collect();
+        let display_label = if !daemon_viewer && !in_own_live {
+            let suffix = format!("({host_display})");
+            if clean_label.ends_with(&suffix) {
+                clean_label
+            } else {
+                format!("{clean_label} {suffix}")
+            }
+        } else {
+            clean_label
+        };
+
+        if allow_mini_app {
+            Some(json!({ "text": display_label, "web_app": { "url": trimmed } }))
+        } else {
+            Some(json!({ "text": display_label, "url": trimmed }))
+        }
     }
 
     /// Fetch an incoming Telegram voice note or audio clip via `getFile` + `/file/bot<token>/<path>`.
@@ -673,17 +749,15 @@ impl Channel for Telegram {
     async fn send_preview(&self, preview: &Preview) -> Result<(), ChannelError> {
         // Telegram takes 1024 characters under a picture.
         let caption: String = preview.caption().chars().take(1000).collect();
-        // Telegram only offers the live "Open browser" Mini App button when a real HTTPS live URL
+        // Telegram only offers the live "Open browser" button when a valid HTTPS live URL
         // (e.g. from `omakaid --tailscale`) is configured; plain HTTP / unconfigured skips it.
         let markup = preview
             .live_url
             .as_deref()
-            .filter(|u| u.starts_with("https://"))
-            .map(|url| {
+            .and_then(|url| self.classify_url_button("Open browser", url, true))
+            .map(|button| {
                 json!({
-                    "inline_keyboard": [[
-                        { "text": "Open browser", "web_app": { "url": url } }
-                    ]]
+                    "inline_keyboard": [[button]]
                 })
                 .to_string()
             });
@@ -795,7 +869,10 @@ impl Channel for Telegram {
     }
 
     async fn send_secret_card(&self, request: &SecretRequest, url: Option<&str>) -> Result<(), ChannelError> {
-        let Some(https_url) = url.filter(|u| u.starts_with("https://")) else {
+        let Some((https_url, button)) = url.and_then(|u| {
+            self.classify_url_button("Enter credentials", u, true)
+                .map(|btn| (u.trim(), btn))
+        }) else {
             return self.send(&default_secret_message(request, url)).await;
         };
         let text = format!(
@@ -807,9 +884,7 @@ impl Channel for Telegram {
             "text": text,
             "link_preview_options": { "is_disabled": true },
             "reply_markup": {
-                "inline_keyboard": [[
-                    { "text": "Enter credentials", "web_app": { "url": https_url } }
-                ]]
+                "inline_keyboard": [[button]]
             }
         });
         let (status, body) = self.post_message(&payload).await?;
@@ -842,10 +917,16 @@ impl Channel for Telegram {
                         rows.push(vec![json!({ "text": item.label, "callback_data": data })]);
                     }
                 }
-                MenuAction::OpenUrl(url) if url.starts_with("https://") => {
-                    rows.push(vec![json!({ "text": item.label, "web_app": { "url": url } })]);
+                MenuAction::OpenUrl(url) => {
+                    if let Some(btn) = self.classify_url_button(&item.label, url, true) {
+                        rows.push(vec![btn]);
+                    }
                 }
-                MenuAction::OpenUrl(_) => {}
+                MenuAction::ExternalUrl(url) => {
+                    if let Some(btn) = self.classify_url_button(&item.label, url, false) {
+                        rows.push(vec![btn]);
+                    }
+                }
             }
         }
         if rows.is_empty() {

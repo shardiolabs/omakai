@@ -30,6 +30,11 @@ pub struct ChannelFile {
     /// only when on, so a file without it is still read by an older daemon.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub previews: bool,
+    /// Exact `https://host[:port]` origins allowed to open inside Telegram Mini App (`web_app`)
+    /// buttons in private chats. Automatically added to `[browser] blocked_origins` so agent
+    /// browser tools cannot drive those origins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mini_app_origins: Vec<String>,
 }
 
 impl Default for ChannelFile {
@@ -42,6 +47,7 @@ impl Default for ChannelFile {
             new_session_after_hours: 4,
             base_url: String::new(),
             previews: false,
+            mini_app_origins: Vec::new(),
         }
     }
 }
@@ -83,7 +89,77 @@ pub fn check(file: &ChannelFile) -> Result<()> {
     if file.kind == "telegram" && !file.chat_id.is_some_and(|id| id > 0) {
         bail!("A Telegram channel requires a positive `--chat-id <ID>` (your numeric Telegram user ID for a private chat) so nobody else can control this computer.");
     }
+    for origin in &file.mini_app_origins {
+        parse_mini_app_origin(origin)?;
+    }
     Ok(())
+}
+
+/// Parse and canonicalize an exact `https://host[:port]` origin for `mini_app_origins`.
+/// Rejects `http://`, wildcards, userinfo, paths, queries, and fragments.
+pub fn parse_mini_app_origin(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("`mini_app_origins` entry cannot be empty.");
+    }
+    if trimmed.contains('*') || trimmed.chars().any(char::is_whitespace) {
+        bail!("`mini_app_origins` entry `{trimmed}` must be an exact origin without wildcards or whitespace.");
+    }
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        bail!("`mini_app_origins` entry `{trimmed}` must start with `https://`.");
+    };
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+        bail!(
+            "`mini_app_origins` entry `{trimmed}` must be `https://host` (plus optional `:port`) with no path, query, fragment, or credentials."
+        );
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .with_context(|| format!("`mini_app_origins` entry `{trimmed}` is not a valid URL"))?;
+    if parsed.scheme() != "https" {
+        bail!("`mini_app_origins` entry `{trimmed}` must use `https://`, not `{}://`.", parsed.scheme());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("`mini_app_origins` entry `{trimmed}` must not contain embedded credentials.");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("`mini_app_origins` entry `{trimmed}` must not contain a query string or fragment.");
+    }
+    let Some(host) = parsed.host_str() else {
+        bail!("`mini_app_origins` entry `{trimmed}` has no host.");
+    };
+    let host_lower = host.to_ascii_lowercase();
+    Ok(match parsed.port() {
+        Some(port) if port != 443 => format!("https://{host_lower}:{port}"),
+        _ => format!("https://{host_lower}"),
+    })
+}
+
+/// Canonical `https://host[:port]` origin extracted from a full `https://` URL.
+pub fn canonical_https_origin(url: &reqwest::Url) -> Option<String> {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    Some(match url.port() {
+        Some(port) if port != 443 => format!("https://{host}:{port}"),
+        _ => format!("https://{host}"),
+    })
+}
+
+/// Collect canonical `mini_app_origins` across every valid channel file in `dir` so
+/// `[browser] blocked_origins` automatically isolates all configured Mini App origins.
+pub fn collect_all_mini_app_origins(dir: &Path) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for (_, res) in load_all(dir) {
+        if let Ok(file) = res {
+            for raw in &file.mini_app_origins {
+                if let Ok(origin) = parse_mini_app_origin(raw) {
+                    set.insert(origin);
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
 }
 
 /// Validate `base_url` when saving new or edited channel files. Kept out of `load` so

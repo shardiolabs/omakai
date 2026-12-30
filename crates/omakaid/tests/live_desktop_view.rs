@@ -295,6 +295,7 @@ async fn desktop_mode_switch_is_channel_scoped_and_revoke_cancels_voice_turn_and
             new_session_after_hours: 4,
             base_url: wa_url.clone(),
             previews: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -311,6 +312,7 @@ async fn desktop_mode_switch_is_channel_scoped_and_revoke_cancels_voice_turn_and
             new_session_after_hours: 4,
             base_url: wa_url,
             previews: true,
+            ..Default::default()
         },
     )
     .unwrap();

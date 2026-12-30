@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use omakai_core::config::BrowserConfig;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,6 +70,61 @@ pub fn validate_navigation_url(raw: &str) -> Result<String> {
 /// check before navigating had passed.
 pub(crate) const DEVTOOLS_PAGE_BLOCKED: &str =
     "Blocked: the page is on the browser's own DevTools address, which Omakai does not read or control.";
+
+/// Said when a page is on an origin listed in `[browser] blocked_origins` or any channel's
+/// `mini_app_origins`.
+pub(crate) const BLOCKED_ORIGIN_PAGE_MSG: &str =
+    "Blocked: the page is on a protected origin in [browser] blocked_origins (or channel mini_app_origins), which Omakai does not read or control.";
+
+/// Parse and canonicalize an exact `http://` or `https://` origin (`scheme://lowercase_host[:port]`,
+/// omitting default ports 80/443), rejecting wildcards, credentials, paths, queries, and fragments.
+pub fn parse_blocked_origin(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("blocked origin cannot be empty");
+    }
+    if trimmed.contains('*') || trimmed.chars().any(char::is_whitespace) {
+        bail!("blocked origin `{trimmed}` must be an exact origin without wildcards or whitespace");
+    }
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        bail!("blocked origin `{trimmed}` must start with https:// or http://");
+    };
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+        bail!(
+            "blocked origin `{trimmed}` must be scheme + host (+ optional port) only, without a path, query, fragment, or credentials"
+        );
+    }
+    let parsed = reqwest::Url::parse(trimmed).with_context(|| format!("`{trimmed}` is not a valid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("blocked origin `{trimmed}` must use https:// or http://");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("blocked origin `{trimmed}` must not contain embedded credentials");
+    }
+    let Some(host) = parsed.host_str() else {
+        bail!("blocked origin `{trimmed}` has no host");
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let default_port = if parsed.scheme() == "https" { 443 } else { 80 };
+    Ok(match parsed.port() {
+        Some(port) if port != default_port => format!("{}://{host_lower}:{port}", parsed.scheme()),
+        _ => format!("{}://{host_lower}", parsed.scheme()),
+    })
+}
+
+/// Canonical `http(s)://lowercase_host[:non_default_port]` origin of any web URL.
+pub(crate) fn canonical_web_origin(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let default_port = if parsed.scheme() == "https" { 443 } else { 80 };
+    Some(match parsed.port() {
+        Some(port) if port != default_port => format!("{}://{host}:{port}", parsed.scheme()),
+        _ => format!("{}://{host}", parsed.scheme()),
+    })
+}
 
 /// True for every host spelling a browser resolves to this machine without asking DNS:
 /// loopback and unspecified addresses (also IPv4-mapped IPv6) and the `localhost` names.
@@ -168,6 +223,9 @@ pub(crate) struct CdpClient {
     config: BrowserConfig,
     http: Result<reqwest::Client, String>,
     profile_dir: PathBuf,
+    configured_blocked_origins: BTreeSet<String>,
+    blocked_origins_error: Option<String>,
+    extra_blocked_origins: std::sync::RwLock<BTreeSet<String>>,
     active_target: std::sync::Mutex<Option<String>>,
     /// Snapshot cache keyed per tab id so inspecting another tab never clobbers the active tab.
     snapshot_cache: std::sync::Mutex<HashMap<String, CachedSnapshot>>,
@@ -194,10 +252,26 @@ impl CdpClient {
             .timeout(Duration::from_secs(config.timeout_secs.clamp(5, 120)))
             .build()
             .map_err(|e| e.to_string());
+        let mut configured_blocked_origins = BTreeSet::new();
+        let mut blocked_origins_error = None;
+        for raw in &config.blocked_origins {
+            match parse_blocked_origin(raw) {
+                Ok(canonical) => {
+                    configured_blocked_origins.insert(canonical);
+                }
+                Err(e) => {
+                    blocked_origins_error = Some(format!("invalid [browser] blocked_origins entry `{raw}`: {e:#}"));
+                    break;
+                }
+            }
+        }
         Self {
             config,
             http,
             profile_dir,
+            configured_blocked_origins,
+            blocked_origins_error,
+            extra_blocked_origins: std::sync::RwLock::new(BTreeSet::new()),
             active_target: std::sync::Mutex::new(None),
             snapshot_cache: std::sync::Mutex::new(HashMap::new()),
             managed_child: std::sync::Mutex::new(None),
@@ -307,6 +381,9 @@ impl CdpClient {
     pub(crate) fn person_may_act_on(&self, url: &str) -> Result<()> {
         if self.is_devtools_url(url) {
             bail!("{DEVTOOLS_PAGE_BLOCKED}");
+        }
+        if self.is_blocked_origin_url(url) {
+            bail!("{BLOCKED_ORIGIN_PAGE_MSG}");
         }
         if crate::preview::host_of(url).is_none() {
             bail!("there is no web page to act on");
@@ -443,6 +520,9 @@ impl CdpClient {
         if entry.get("url").and_then(Value::as_str).is_some_and(|u| self.is_devtools_url(u)) {
             bail!("{DEVTOOLS_PAGE_BLOCKED}");
         }
+        if entry.get("url").and_then(Value::as_str).is_some_and(|u| self.is_blocked_origin_url(u)) {
+            bail!("{BLOCKED_ORIGIN_PAGE_MSG}");
+        }
         if let Some(entry_id) = entry.get("id").and_then(Value::as_i64) {
             self.send_cdp(&page, "Page.navigateToHistoryEntry", json!({ "entryId": entry_id }), cancel).await?;
             self.after_person_input(&page, cancel).await;
@@ -458,8 +538,43 @@ impl CdpClient {
         Ok(())
     }
 
+    pub(crate) fn set_extra_blocked_origins(&self, origins: Vec<String>) {
+        let mut set = BTreeSet::new();
+        for raw in origins {
+            if let Ok(canonical) = parse_blocked_origin(&raw) {
+                set.insert(canonical);
+            }
+        }
+        *self.extra_blocked_origins.write().unwrap_or_else(|p| p.into_inner()) = set;
+    }
+
+    pub(crate) fn is_blocked_origin_url(&self, url: &str) -> bool {
+        if self.blocked_origins_error.is_some() {
+            return true;
+        }
+        let Some(origin) = canonical_web_origin(url) else {
+            return false;
+        };
+        if self.configured_blocked_origins.contains(&origin) {
+            return true;
+        }
+        self.extra_blocked_origins
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&origin)
+    }
+
     pub(crate) fn validate_nav_url(&self, raw: &str) -> Result<String> {
-        validate_navigation_url_for_cdp(raw, &self.config.cdp_url)
+        if let Some(ref err) = self.blocked_origins_error {
+            bail!("blocked: {err}");
+        }
+        let valid = validate_navigation_url_for_cdp(raw, &self.config.cdp_url)?;
+        if self.is_blocked_origin_url(&valid) {
+            bail!(
+                "blocked: that address is on a protected origin in [browser] blocked_origins (or channel mini_app_origins), which Omakai does not open."
+            );
+        }
+        Ok(valid)
     }
 
     /// Whether `url` (a live page URL or a history entry) is this browser's DevTools endpoint.
@@ -470,15 +585,25 @@ impl CdpClient {
     /// Move a tab that ended up on the DevTools endpoint to `about:blank` and return the
     /// error to give the model. Nothing from that page is included.
     pub(crate) async fn leave_devtools_page(&self, target: &TargetInfo, cancel: &CancellationToken) -> String {
+        self.leave_forbidden_page(target, DEVTOOLS_PAGE_BLOCKED, cancel).await
+    }
+
+    /// Move a tab that ended up on a `blocked_origins` / `mini_app_origins` page to
+    /// `about:blank` and return the error to give the model.
+    pub(crate) async fn leave_blocked_origin_page(&self, target: &TargetInfo, cancel: &CancellationToken) -> String {
+        self.leave_forbidden_page(target, BLOCKED_ORIGIN_PAGE_MSG, cancel).await
+    }
+
+    async fn leave_forbidden_page(&self, target: &TargetInfo, prefix: &str, cancel: &CancellationToken) -> String {
         let moved = self.send_cdp(target, "Page.navigate", json!({ "url": "about:blank" }), cancel).await.is_ok();
         if moved {
             self.replace_tab_url(&target.id, "about:blank");
-            format!("{DEVTOOLS_PAGE_BLOCKED} The tab was moved to about:blank. Open a different page with browser__navigate.")
+            format!("{prefix} The tab was moved to about:blank. Open a different page with browser__navigate.")
         } else {
             // Forget the tab so nothing acts on it until browser__tabs lists it again.
             self.remove_tab_snapshot(&target.id);
             format!(
-                "{DEVTOOLS_PAGE_BLOCKED} The tab could not be moved away. Run browser__tabs, then close it with browser__history close."
+                "{prefix} The tab could not be moved away. Run browser__tabs, then close it with browser__history close."
             )
         }
     }
@@ -1037,6 +1162,7 @@ impl CdpClient {
     pub(crate) async fn refresh_tab_url(&self, target: &TargetInfo, cancel: &CancellationToken) -> Result<(), String> {
         match self.read_live_url(target, cancel).await {
             Ok(url) if self.is_devtools_url(&url) => return Err(self.leave_devtools_page(target, cancel).await),
+            Ok(url) if self.is_blocked_origin_url(&url) => return Err(self.leave_blocked_origin_page(target, cancel).await),
             Ok(url) => self.replace_tab_url(&target.id, &url),
             Err(_) => self.remove_tab_snapshot(&target.id),
         }

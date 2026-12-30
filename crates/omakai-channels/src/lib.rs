@@ -14,9 +14,9 @@ pub mod voice;
 pub mod whatsapp;
 
 pub use manager::{
-    MAX_FILE_BYTES, MAX_IMAGE_BYTES, Manager, send_file_bytes_to, send_file_bytes_to_in_dirs, send_file_to,
-    send_file_to_in_dirs, send_image_bytes_to, send_image_bytes_to_in_dirs, send_image_to, send_image_to_in_dirs,
-    send_to, send_to_in_dirs,
+    LinkButton, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_SEND_BUTTONS, Manager, send_buttons_to,
+    send_buttons_to_in_dirs, send_file_bytes_to, send_file_bytes_to_in_dirs, send_file_to, send_file_to_in_dirs,
+    send_image_bytes_to, send_image_bytes_to_in_dirs, send_image_to, send_image_to_in_dirs, send_to, send_to_in_dirs,
 };
 pub use runner::{Runner, split_message};
 
@@ -101,8 +101,13 @@ pub struct ArtifactSummary {
 pub enum MenuAction {
     /// Send a channel command back into the runner when tapped/selected (e.g. `"/spaces notes"`).
     Command(String),
-    /// Open an HTTPS viewer page (Telegram Mini App `web_app` button; WhatsApp clickable URL).
+    /// Open an HTTPS viewer page hosted by Omakai itself (Telegram Mini App `web_app` button in
+    /// private chats on the daemon's own live origin; WhatsApp clickable URL).
     OpenUrl(String),
+    /// Open an external HTTPS URL supplied via `omakai channel send --button-url` (Telegram Mini
+    /// App `web_app` button only in private chats when the URL's origin is in `mini_app_origins`
+    /// or the daemon's live origin; otherwise a standard `"url"` button with host suffix).
+    ExternalUrl(String),
 }
 
 /// One interactive option in a channel menu.
@@ -266,6 +271,20 @@ pub trait Host: Send + Sync {
     fn browser_live_url(&self, _channel: &str) -> Option<String> {
         None
     }
+    /// Mint or reuse a live browser view link for `channel` on demand (e.g. `/browser` even
+    /// while idle between turns). Defaults to [`Self::browser_live_url`].
+    fn ensure_browser_live_url(&self, channel: &str, _may_control: bool) -> Option<String> {
+        self.browser_live_url(channel)
+    }
+    /// Canonical `https://host[:port]` origin of the daemon's own live viewer server, if active.
+    fn live_public_origin(&self) -> Option<String> {
+        None
+    }
+    /// True when the daemon's HTTPS live browser viewer (`--tailscale` or `live_public_url`) is
+    /// active, allowing `/browser` and `browser__share_live` even when `previews = false`.
+    fn browser_live_enabled(&self) -> bool {
+        self.live_public_origin().is_some()
+    }
     /// True while the person on `channel` is actively watching the live browser view.
     /// Channels skip static chat snapshot photos while true.
     fn browser_has_live_viewer(&self, _channel: &str) -> bool {
@@ -345,7 +364,7 @@ pub fn format_text_menu(text: &str, items: &[MenuItem]) -> String {
                 lines.push(format!("{num}. {}", item.label));
                 num += 1;
             }
-            MenuAction::OpenUrl(url) => {
+            MenuAction::OpenUrl(url) | MenuAction::ExternalUrl(url) => {
                 lines.push(format!("- {} — {url}", item.label));
             }
         }

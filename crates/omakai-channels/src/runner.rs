@@ -21,6 +21,8 @@ pub struct Live {
     pub(crate) mode_override: Option<ApprovalMode>,
     // A web command can start a new conversation while a chat or web turn is still running.
     pub(crate) generation: u64,
+    /// Set when `browser__share_live` or `/browser` delivered a live browser link externally.
+    pub(crate) live_link_sent: bool,
 }
 
 impl Live {
@@ -47,6 +49,7 @@ impl Live {
             return Err(e);
         }
         self.generation += 1;
+        self.live_link_sent = false;
         if !id.trim().is_empty() {
             host.session_ended(id.trim());
         }
@@ -241,6 +244,19 @@ impl Turn {
 }
 
 impl Runner {
+    fn live_browser_active(&self) -> bool {
+        self.previews || self.host.browser_live_enabled()
+    }
+
+    fn has_live_link(&self, conv: &Conversation) -> bool {
+        conv.live_link_sent || self.live.lock().unwrap_or_else(|p| p.into_inner()).live_link_sent
+    }
+
+    fn set_live_link(&self, conv: &mut Conversation, sent: bool) {
+        conv.live_link_sent = sent;
+        self.live.lock().unwrap_or_else(|p| p.into_inner()).live_link_sent = sent;
+    }
+
     fn set(&self, state: &str, detail: Option<String>) {
         let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
         live.state = state.into();
@@ -285,9 +301,11 @@ impl Runner {
             for id in &turn.pending_secrets {
                 self.host.revoke_secret_url(id);
             }
-            self.host.browser_turn_ended(&self.name);
+            if self.live_browser_active() {
+                self.host.browser_turn_ended(&self.name);
+            }
         }
-        if self.previews {
+        if self.live_browser_active() {
             self.host.browser_session_ended(&self.name);
         }
     }
@@ -376,10 +394,10 @@ impl Runner {
         // mode carries over.
         self.host.revoke_artifact_links(&self.name);
         self.host.revoke_desktop_links(&self.name);
-        if self.previews {
+        if self.live_browser_active() {
             self.host.browser_session_ended(&self.name);
         }
-        conv.live_link_sent = false;
+        self.set_live_link(conv, false);
         conv.desktop_link_sent = false;
         let desc = match next {
             ApprovalMode::Ask => "ask (asks before changes)",
@@ -582,10 +600,10 @@ impl Runner {
                 let _ = self.say(&format!("Could not clear the conversation: {e}. Send /new to retry.")).await;
                 return;
             }
-            if self.previews {
+            if self.live_browser_active() {
                 self.host.browser_session_ended(&self.name);
             }
-            conv.live_link_sent = false;
+            self.set_live_link(conv, false);
             conv.desktop_link_sent = false;
             let _ = self.say("Started a new conversation.").await;
             return;
@@ -628,17 +646,23 @@ impl Runner {
             return;
         }
 
+        if !has_media && word == "/browser" {
+            self.handle_browser_command(conv).await;
+            return;
+        }
+
         // Nothing runs, so `stop` can only mean a live view this chat was sent a link to.
         // With no such link the word is an answer to the model, as on a channel without one.
+        let has_browser_link = self.live_browser_active() && self.has_live_link(conv);
         if !has_media
             && matches!(word, "stop" | "cancel" | "/stop")
-            && ((self.previews && conv.live_link_sent) || conv.desktop_link_sent)
+            && (has_browser_link || conv.desktop_link_sent)
         {
-            let closed_browser = self.previews && conv.live_link_sent;
+            let closed_browser = has_browser_link;
             let closed_desktop = conv.desktop_link_sent;
             if closed_browser {
                 self.host.browser_session_ended(&self.name);
-                conv.live_link_sent = false;
+                self.set_live_link(conv, false);
             }
             if closed_desktop {
                 self.host.revoke_desktop_links(&self.name);
@@ -730,13 +754,12 @@ impl Runner {
             }
             (session, live.asking(self.read_only, self.mode), live.generation)
         };
-        // Only a channel that shows the page gets a way to watch it, and a read-only one
-        // can watch and stop but not act: taking control changes things. A fresh conversation
-        // drops any previous live-view link first.
-        if self.previews {
+        // Live browser view is available whenever `previews` is on or `--tailscale` /
+        // `live_public_url` is active; read-only channels get a watch-only link.
+        if self.live_browser_active() {
             if session.is_none() {
                 self.host.browser_session_ended(&self.name);
-                conv.live_link_sent = false;
+                self.set_live_link(conv, false);
             }
             self.host.browser_turn_started(&self.name, cancel.clone(), !self.read_only);
         }
@@ -1020,7 +1043,7 @@ impl Runner {
                 }
             }
             Note::Event(Event::ToolStarted { call_id, tool, summary, .. }) => {
-                if self.previews
+                if self.live_browser_active()
                     && tool.starts_with("browser__")
                     && let Some(turn) = turn
                 {
@@ -1028,7 +1051,7 @@ impl Runner {
                     turn.used_browser = true;
                     if tool == "browser__close_live" {
                         turn.close_live_calls.insert(call_id);
-                    } else if PAGE_CHANGING.contains(&tool.as_str()) {
+                    } else if self.previews && PAGE_CHANGING.contains(&tool.as_str()) {
                         turn.browsing.insert(call_id);
                     }
                 }
@@ -1061,7 +1084,9 @@ impl Runner {
                     turn.preview_due = true;
                     return;
                 }
-                conv.live_link_sent |= turn.sent_live_link().await;
+                if turn.sent_live_link().await {
+                    self.set_live_link(conv, true);
+                }
                 turn.last_preview = Some(Instant::now());
                 turn.preview_due = false;
                 turn.picture = Some(self.show_page(PREVIEW_SETTLE));
@@ -1071,10 +1096,11 @@ impl Runner {
                 let Some(generation) = turn.as_ref().map(|t| t.generation) else { return };
                 let was_cancelled = turn.as_ref().is_some_and(|t| t.cancel.is_cancelled());
                 let close_live = turn.as_ref().is_some_and(|t| t.close_live);
-                if self.previews {
+                let live_browser = self.live_browser_active();
+                if live_browser {
                     if was_cancelled {
                         self.host.browser_session_ended(&self.name);
-                        conv.live_link_sent = false;
+                        self.set_live_link(conv, false);
                         self.host.set_browser_activity("Stopped");
                     } else {
                         self.host.browser_turn_ended(&self.name);
@@ -1095,7 +1121,7 @@ impl Runner {
                     // A turn that was stopped or failed shows nothing more.
                     if done.cancel.is_cancelled() || result.is_err() {
                         done.stop();
-                    } else {
+                    } else if self.previews {
                         // The answer must not arrive before the page it is about. No turn
                         // is running now, and each picture gives up after `PREVIEW_LIMIT`.
                         let mut sent = false;
@@ -1105,12 +1131,14 @@ impl Runner {
                         if done.preview_due && !self.host.browser_has_live_viewer(&self.name) {
                             sent |= self.show_page(Duration::ZERO).await.unwrap_or(false);
                         }
-                        conv.live_link_sent |= sent;
+                        if sent {
+                            self.set_live_link(conv, true);
+                        }
                     }
                     // A turn that failed keeps its live view, and the link an earlier
                     // picture of it carried.
-                    if !was_cancelled {
-                        conv.live_link_sent |= done.sent_live_link().await;
+                    if !was_cancelled && done.sent_live_link().await {
+                        self.set_live_link(conv, true);
                     }
                 }
                 let ok_turn = result.is_ok();
@@ -1168,9 +1196,9 @@ impl Runner {
                         let _ = self.say(&format!("That did not work: {why}{hint}")).await;
                     }
                 }
-                if self.previews && close_live && ok_turn && !was_cancelled {
+                if live_browser && close_live && ok_turn && !was_cancelled {
                     self.host.browser_session_ended(&self.name);
-                    conv.live_link_sent = false;
+                    self.set_live_link(conv, false);
                 }
                 if was_cancelled || stopped_cancelled {
                     // A stop ends everything that was waiting; "Stopping." said so. What
@@ -1420,6 +1448,29 @@ impl Runner {
         }
     }
 
+    async fn handle_browser_command(&self, conv: &mut Conversation) {
+        let Some(url) = self.host.ensure_browser_live_url(&self.name, !self.read_only) else {
+            let _ = self
+                .say("Live browser view is off. Set `enabled = true` under [browser] in ~/.config/omakai/config.toml and start `omakaid --tailscale` (or set `live_public_url`).")
+                .await;
+            return;
+        };
+        let items = vec![MenuItem {
+            label: "Open live browser".into(),
+            action: MenuAction::OpenUrl(url),
+        }];
+        let header = if self.read_only {
+            "Live browser (watch-only — this channel is read-only):"
+        } else {
+            "Live browser — watch, approve, or take control:"
+        };
+        if self.channel.send_menu(header, &items).await.is_ok() {
+            self.set_live_link(conv, true);
+        } else {
+            tracing::warn!(channel = %self.name, "could not send live browser menu");
+        }
+    }
+
     /// The session to continue: the last one, unless it has been quiet for too long.
     fn session(&self) -> Option<String> {
         let age = std::fs::metadata(&self.session_file).and_then(|m| m.modified()).ok()?;
@@ -1523,7 +1574,7 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
 }
 
 fn is_control_word(word: &str) -> bool {
-    matches!(word, "stop" | "cancel" | "/stop" | "/new" | "new" | "/clear" | "/mode" | "/screen" | "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
+    matches!(word, "stop" | "cancel" | "/stop" | "/new" | "new" | "/clear" | "/mode" | "/screen" | "/browser" | "yes" | "y" | "ok" | "allow" | "always" | "no" | "n" | "deny")
 }
 
 /// A word that answers an approval question.
