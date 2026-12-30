@@ -609,8 +609,8 @@ impl FallbackClient {
         if sticky < n && state.legs[sticky].cooled_until.is_none() {
             order.push(sticky);
         }
-        for idx in 0..n {
-            if idx != sticky && state.legs[idx].cooled_until.is_none() {
+        for (idx, health) in state.legs.iter().enumerate().take(n) {
+            if idx != sticky && health.cooled_until.is_none() {
                 order.push(idx);
             }
         }
