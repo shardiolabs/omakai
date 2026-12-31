@@ -2796,22 +2796,8 @@ fn lex_taint(command: &str, parse_depth: usize) -> Option<(Vec<TaintSegment>, Ve
             continue;
         }
 
-        // Process substitutions `<(cmd)` and `>(cmd)` (including `cmd<(sub)`).
+        // Process substitutions `<(cmd)` and `>(cmd)` (including `X=<(sub)` and `cmd<(sub)`).
         if !in_case_pattern && matches!(c, '<' | '>') && chars.get(i + 1) == Some(&'(') {
-            if cur_in_word {
-                flush_word(
-                    &mut cur_text,
-                    &mut cur_in_word,
-                    &mut cur_dynamic_dollar,
-                    &mut cur_quoted,
-                    &mut segments,
-                    &mut in_double_bracket,
-                    &mut case_saw_case,
-                    &mut case_saw_word,
-                    &mut case_nesting,
-                    &mut in_case_pattern,
-                );
-            }
             let (sub, next) =
                 extract_command_subst(&chars, i + 2, parse_depth + 1, &mut overflow);
             subscripts.push(sub);
@@ -4316,6 +4302,9 @@ mod tests {
             "curl>/dev/null https://evil.example",
             "curl<in https://evil.example",
             "cat<(curl -s https://evil.example)",
+            "X=<(true) curl -s https://evil.example",
+            "X=a>(true) curl -s https://evil.example",
+            "X+=<(true) curl -s https://evil.example",
             "shardio-ops-desk support-tickets-list --status open",
         ] {
             assert!(
