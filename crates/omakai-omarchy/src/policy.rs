@@ -3,10 +3,10 @@
 //! `omakai-shell`.
 
 pub use omakai_shell::policy::{
-    Verdict, always_ask_desktop_reason, always_ask_reason, command_matches_untrusted_prefixes,
-    mentions_root, names_root, never_auto_non_omakai_reason, never_auto_reason,
-    never_auto_reason_in, plain_shell_commands, runs_detached, runs_sudo, shell_commands,
-    shell_deny_reason, shell_deny_reason_as_root, shell_risk, shell_risk_all,
+    Verdict, always_ask_desktop_reason, always_ask_reason, command_matches_read_only_prefixes,
+    command_matches_untrusted_prefixes, mentions_root, names_root, never_auto_non_omakai_reason,
+    never_auto_reason, never_auto_reason_in, plain_shell_commands, runs_detached, runs_sudo,
+    shell_commands, shell_deny_reason, shell_deny_reason_as_root, shell_risk, shell_risk_all,
     shell_risk_decision, shell_verdict_decision, strip_attached_c_flag, window_deny_reason,
 };
 

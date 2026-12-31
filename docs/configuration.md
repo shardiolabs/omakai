@@ -64,6 +64,7 @@ notify = true                  # also ask through a desktop notification when a 
 mode = "ask"                   # "ask" (default), "auto" (decision model via Keystone), or "bypass"
 ask_after_untrusted = true     # keep asking after reading untrusted output (MCP, browser, or matching shell prefixes), even with bypass on (auto mode always asks you after such output, whatever this says)
 untrusted_shell_prefixes = []  # shell command prefixes (e.g. ["gh issue", "curl"]) whose output marks the session tainted
+read_only_shell_prefixes = []  # shell command prefixes (e.g. ["shardio-ops* episodes"]) classified ReadOnly when free of variables, wrappers, and file redirections
 unattended_refuse_writes_when_tainted = true  # in unattended trigger runs, refuse state-changing calls once tainted even if matched by --allow (unless the trigger sets allow_tainted_writes = true)
 
 [approvals.decision]

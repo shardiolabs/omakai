@@ -6994,3 +6994,92 @@ async fn untrusted_shell_prefixes_taint_session_and_guard_unattended_writes() {
         assert_eq!(w2_audit.outcome, "refused");
     }
 }
+
+#[tokio::test]
+async fn read_only_shell_prefixes_run_unprompted_after_taint_while_mutations_still_ask() {
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::{SystemProfileSetting, proto::PromptParams};
+    use omakai_shell::{Env, ShellTool};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let mut config = Config::default();
+    config.system.profile = SystemProfileSetting::Generic;
+    config.approvals.ask_after_untrusted = true;
+    config.approvals.untrusted_shell_prefixes = vec!["echo tickets".into()];
+    config.approvals.read_only_shell_prefixes = vec!["echo tickets".into(), "echo episodes".into(), "echo ---".into()];
+
+    let shell = Arc::new(
+        ShellTool::new(Arc::new(Env::default()), 8000, config.sandbox.clone(), config.sudo.clone())
+            .with_untrusted_prefixes(config.approvals.untrusted_shell_prefixes.clone())
+            .with_read_only_prefixes(config.approvals.read_only_shell_prefixes.clone()),
+    );
+    let approver = Arc::new(FakeApprover {
+        decisions: Mutex::new(vec![Decision::Deny].into()),
+        everything: Mutex::new(true), // bypass mode enabled
+        ..Default::default()
+    });
+    let agent = Agent::new(AgentDeps {
+        config,
+        store: store.clone(),
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![shell],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    // Turn 1: `echo tickets` is ReadOnly and taints the session.
+    // Turn 2 (or step 2 in tainted session): `echo episodes; echo --- | head -5` is ReadOnly -> 0 prompts!
+    // Step 3 in tainted session: `echo mutate` does NOT match `read_only_shell_prefixes` -> MUST ask!
+    model.push(vec![
+        Step::Calls(vec![("c1", "shell", r#"{"command":"echo tickets"}"#)]),
+        Step::Calls(vec![("c2", "shell", r#"{"command":"echo episodes; echo --- | head -5"}"#)]),
+        Step::Calls(vec![("c3", "shell", r#"{"command":"echo mutate"}"#)]),
+        Step::Say("done"),
+    ]);
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let Reply::Turn { session, .. } = agent
+        .run_turn(
+            PromptParams {
+                session: None,
+                text: "ops check".into(),
+                images: vec![],
+                audio: vec![],
+                cwd: Some("/tmp".into()),
+                space: None,
+                audio_path: None,
+                unattended: None,
+                asking: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected turn");
+    };
+
+    assert!(store.session(&session).unwrap().unwrap().tainted);
+    let asked = approver.seen();
+    assert_eq!(asked.len(), 1, "only the non-read-only shell command must prompt: {asked:?}");
+    assert!(asked[0].summary.contains("echo mutate"), "{asked:?}");
+
+    let audit = store.audit_entries(Some(&session), 10).unwrap();
+    let c2 = audit.iter().find(|a| a.call_id == "c2").unwrap();
+    assert_eq!(c2.risk, "read_only");
+    assert_eq!(c2.decided_by, "read_only");
+    assert!(c2.tainted);
+    assert_eq!(c2.outcome, "ok");
+
+    let c3 = audit.iter().find(|a| a.call_id == "c3").unwrap();
+    assert_eq!(c3.risk, "ask");
+    assert_eq!(c3.decided_by, "person_deny");
+    assert!(c3.tainted);
+}

@@ -94,6 +94,7 @@ pub struct ShellTool {
     description: String,
     root_hook: Option<Arc<dyn ShellRootHook>>,
     untrusted_prefixes: Vec<String>,
+    read_only_prefixes: Vec<String>,
 }
 
 impl ShellTool {
@@ -107,6 +108,7 @@ impl ShellTool {
             description: GENERIC_SHELL_DESCRIPTION.to_string(),
             root_hook: None,
             untrusted_prefixes: Vec::new(),
+            read_only_prefixes: Vec::new(),
         }
     }
 
@@ -125,21 +127,35 @@ impl ShellTool {
         self
     }
 
+    pub fn with_read_only_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.read_only_prefixes = prefixes;
+        self
+    }
+
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
     fn verdict(&self, command: &str) -> Verdict {
-        if let Some(hook) = &self.root_hook
+        let base = if let Some(hook) = &self.root_hook
             && let Some(verdict) = hook.classify(command, &self.sudo)
         {
-            return verdict;
+            verdict
+        } else if self.sudo.enabled && self.sudo.all {
+            policy::shell_risk_all(command)
+        } else {
+            policy::shell_risk(command)
+        };
+        if base.risk == Risk::Ask
+            && base.auto_judgeable
+            && !base.always_ask
+            && !self.read_only_prefixes.is_empty()
+            && policy::command_matches_read_only_prefixes(command, &self.read_only_prefixes)
+        {
+            return Verdict::read_only();
         }
-        if self.sudo.enabled && self.sudo.all {
-            return policy::shell_risk_all(command);
-        }
-        policy::shell_risk(command)
+        base
     }
 
     async fn run_with_sudo(&self, command: &str, ctx: &ToolCtx) -> ToolOutput {
@@ -291,6 +307,23 @@ mod tests {
         // Denied commands do not run and do not taint.
         let denied = tool.call(json!({"command": "sudo printf nope"}), &ctx).await;
         assert!(denied.is_error && !denied.untrusted, "{denied:?}");
+    }
+
+    #[tokio::test]
+    async fn read_only_prefixes_classify_as_read_only_while_preserving_output_taint() {
+        let tool = ShellTool::new(Arc::new(Env::default()), 4000, SandboxConfig::default(), SudoConfig::default())
+            .with_untrusted_prefixes(vec!["echo untrusted".into()])
+            .with_read_only_prefixes(vec!["echo".into()]);
+        let ctx = ToolCtx::new("s", std::env::temp_dir(), CancellationToken::new());
+
+        let ro_dec = tool.risk(&json!({"command": "echo untrusted | head -5"}));
+        assert_eq!(ro_dec.risk, Risk::ReadOnly);
+
+        let out = tool.call(json!({"command": "echo untrusted | head -5"}), &ctx).await;
+        assert!(!out.is_error && out.untrusted, "{out:?}");
+
+        let write_dec = tool.risk(&json!({"command": "echo untrusted > /tmp/omakai-ro-test"}));
+        assert_eq!(write_dec.risk, Risk::Ask);
     }
 
     #[test]

@@ -349,6 +349,13 @@ pub struct ApprovalConfig {
     /// marked untrusted so `ask_after_untrusted` taints the session. Empty by default.
     #[serde(default)]
     pub untrusted_shell_prefixes: Vec<String>,
+    /// Command prefixes (e.g. `["shardio-ops* episodes", "t3-escalate list"]`) whose `shell`
+    /// calls are classified `Risk::ReadOnly` when every simple command in the line matches one
+    /// of these prefixes (or pipes into a stdin-only `head`/`tail`/`wc`/`grep`/`jq` filter with
+    /// no file arguments) without variables, command substitutions, control-flow blocks,
+    /// environment overrides, or file redirections. Empty by default.
+    #[serde(default)]
+    pub read_only_shell_prefixes: Vec<String>,
     /// During unattended trigger runs, refuse subsequent state-changing (`Risk::Ask`) tool
     /// calls once the session is tainted by untrusted output, even when matched by `--allow`
     /// (unless `allow_tainted_writes = true` is set on that trigger). On by default.
@@ -367,6 +374,7 @@ impl Default for ApprovalConfig {
             mode: omakai_proto::ApprovalMode::Ask,
             ask_after_untrusted: true,
             untrusted_shell_prefixes: Vec::new(),
+            read_only_shell_prefixes: Vec::new(),
             unattended_refuse_writes_when_tainted: true,
             decision: DecisionModelConfig::default(),
         }
@@ -974,6 +982,7 @@ mod tests {
         assert_eq!(c.approvals.channel_timeout_secs, 0, "a channel waits unless told otherwise");
         assert_eq!(c.approvals.mode, omakai_proto::ApprovalMode::Ask, "and asking stays on");
         assert!(c.approvals.untrusted_shell_prefixes.is_empty());
+        assert!(c.approvals.read_only_shell_prefixes.is_empty());
         assert!(c.approvals.unattended_refuse_writes_when_tainted);
     }
 
@@ -982,18 +991,23 @@ mod tests {
         let def = Config::default();
         assert_eq!(def.system.profile, SystemProfileSetting::Auto);
         assert!(def.approvals.untrusted_shell_prefixes.is_empty());
+        assert!(def.approvals.read_only_shell_prefixes.is_empty());
         assert!(def.approvals.unattended_refuse_writes_when_tainted);
 
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("config.toml");
         std::fs::write(
             &p,
-            "[system]\nprofile = \"generic\"\n\n[approvals]\nuntrusted_shell_prefixes = [\"gh\", \"curl\"]\nunattended_refuse_writes_when_tainted = false\n",
+            "[system]\nprofile = \"generic\"\n\n[approvals]\nuntrusted_shell_prefixes = [\"gh\", \"curl\"]\nread_only_shell_prefixes = [\"shardio-ops* episodes\", \"echo\"]\nunattended_refuse_writes_when_tainted = false\n",
         )
         .unwrap();
         let c = Config::load_from(&p).unwrap();
         assert_eq!(c.system.profile, SystemProfileSetting::Generic);
         assert_eq!(c.approvals.untrusted_shell_prefixes, vec!["gh", "curl"]);
+        assert_eq!(
+            c.approvals.read_only_shell_prefixes,
+            vec!["shardio-ops* episodes", "echo"]
+        );
         assert!(!c.approvals.unattended_refuse_writes_when_tainted);
 
         std::fs::write(&p, "[system]\nprofile = \"omarchy\"\n").unwrap();

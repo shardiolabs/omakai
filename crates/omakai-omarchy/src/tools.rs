@@ -742,6 +742,7 @@ pub(crate) fn omarchy_shell_tool(env: Arc<Env>, cap: usize, config: &Config) -> 
         .with_description(OMARCHY_SHELL_DESCRIPTION)
         .with_root_hook(Arc::new(OmarchyRootHook { env, cap }))
         .with_untrusted_prefixes(config.approvals.untrusted_shell_prefixes.clone())
+        .with_read_only_prefixes(config.approvals.read_only_shell_prefixes.clone())
 }
 
 #[cfg(test)]
