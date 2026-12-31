@@ -345,15 +345,17 @@ pub struct ApprovalConfig {
     /// output, untrusted shell command output, or untrusted metadata, even when `bypass`,
     /// `auto`, or session-allow is on.
     pub ask_after_untrusted: bool,
-    /// Command prefixes (e.g. `["gh", "curl", "git log"]`) whose `shell` tool output is
-    /// marked untrusted so `ask_after_untrusted` taints the session. Empty by default.
+    /// Command prefixes (e.g. `["gh", "curl", "git log", "shardio-ops* logs"]`) whose `shell`
+    /// tool output is marked untrusted so `ask_after_untrusted` taints the session. A bare
+    /// first token (no `/`) may end with a single `*` after a non-empty stem. Empty by default.
     #[serde(default)]
     pub untrusted_shell_prefixes: Vec<String>,
     /// Command prefixes (e.g. `["shardio-ops* episodes", "t3-escalate list"]`) whose `shell`
     /// calls are classified `Risk::ReadOnly` when every simple command in the line matches one
     /// of these prefixes (or pipes into a stdin-only `head`/`tail`/`wc`/`grep`/`jq` filter with
     /// no file arguments) without variables, command substitutions, control-flow blocks,
-    /// environment overrides, or file redirections. Empty by default.
+    /// environment overrides, or file redirections. Note that configuring a prefix trusts all
+    /// flags and positional arguments accepted by that subcommand. Empty by default.
     #[serde(default)]
     pub read_only_shell_prefixes: Vec<String>,
     /// During unattended trigger runs, refuse subsequent state-changing (`Risk::Ask`) tool

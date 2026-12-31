@@ -324,6 +324,20 @@ mod tests {
 
         let write_dec = tool.risk(&json!({"command": "echo untrusted > /tmp/omakai-ro-test"}));
         assert_eq!(write_dec.risk, Risk::Ask);
+
+        for bypass_attempt in [
+            "echo a \\\r\ntouch marker1",
+            "echo x\x0c# ; touch marker2",
+            "echo x\u{a0}# ; touch marker2",
+            "echo x | grep -E -e\x0c'|^|'\x0c-e /etc/hostname",
+            "echo PWNED >&1\x0cx",
+        ] {
+            assert_eq!(
+                tool.risk(&json!({"command": bypass_attempt})).risk,
+                Risk::Ask,
+                "must ask on non-IFS/CRLF Differential: {bypass_attempt:?}"
+            );
+        }
     }
 
     #[test]
