@@ -1568,6 +1568,29 @@ async fn telegram_asks_for_approval_with_the_command_exactly_as_it_is() {
 }
 
 #[tokio::test]
+async fn telegram_omits_always_button_when_approval_disallows_session_allow() {
+    use omakai_channels::telegram::Telegram;
+    let (base, seen) = fake_service(|_| r#"{"ok":true,"result":true}"#.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let chat = Telegram::new("123:abc".into(), 4242, &base, dir.path().join("t.cursor"));
+
+    chat.send_approval_with_options("a_strict", "Allow?\n`which omakai`", false)
+        .await
+        .unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let sent: serde_json::Value = serde_json::from_slice(&seen[0].1).unwrap();
+    let buttons: Vec<&str> = sent["reply_markup"]["inline_keyboard"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["callback_data"].as_str().unwrap())
+        .collect();
+    assert_eq!(buttons, ["a:a_strict", "d:a_strict"]);
+}
+
+#[tokio::test]
 async fn whatsapp_asks_for_approval_with_the_command_exactly_as_it_is() {
     use omakai_channels::whatsapp::WhatsApp;
     let (base, seen) = fake_service(|path| {

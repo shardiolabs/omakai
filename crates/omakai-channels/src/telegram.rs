@@ -745,12 +745,29 @@ impl Channel for Telegram {
     }
 
     async fn send_approval(&self, approval_id: &str, text: &str) -> Result<(), ChannelError> {
-        let reply_markup = json!({
-            "inline_keyboard": [[
+        self.send_approval_with_options(approval_id, text, true).await
+    }
+
+    async fn send_approval_with_options(
+        &self,
+        approval_id: &str,
+        text: &str,
+        allows_always: bool,
+    ) -> Result<(), ChannelError> {
+        let buttons = if allows_always {
+            json!([
                 { "text": "Allow", "callback_data": format!("a:{approval_id}") },
                 { "text": "Always", "callback_data": format!("s:{approval_id}") },
                 { "text": "Deny", "callback_data": format!("d:{approval_id}") }
-            ]]
+            ])
+        } else {
+            json!([
+                { "text": "Allow", "callback_data": format!("a:{approval_id}") },
+                { "text": "Deny", "callback_data": format!("d:{approval_id}") }
+            ])
+        };
+        let reply_markup = json!({
+            "inline_keyboard": [buttons]
         });
         // No `parse_mode`: the text holds the command being approved, and the person must
         // read exactly what will run. Converted, a `*`, a `_` or a line with `|` in the

@@ -165,6 +165,16 @@ pub trait Channel: Send + Sync {
     async fn send_approval(&self, _approval_id: &str, text: &str) -> Result<(), ChannelError> {
         self.send(text).await
     }
+    /// Ask for approval when `allows_always` controls whether a session-wide "Always" button
+    /// may be offered (`false` for tainted sessions, `always_ask` tools, or Omakai self-config).
+    async fn send_approval_with_options(
+        &self,
+        approval_id: &str,
+        text: &str,
+        _allows_always: bool,
+    ) -> Result<(), ChannelError> {
+        self.send_approval(approval_id, text).await
+    }
     /// Show a picture of the page the agent is on. The default is for a service that takes
     /// no pictures: nothing is sent.
     async fn send_preview(&self, _preview: &Preview) -> Result<(), ChannelError> {

@@ -185,6 +185,13 @@ pub trait Tool: Send + Sync {
     fn returns_untrusted(&self) -> Option<bool> {
         None
     }
+    /// Whether this tool's `ToolSpec` metadata (name, description, parameter schema) comes from
+    /// an untrusted external source (such as an MCP server) and should taint `find_tools` /
+    /// `unknown_tool` suggestions. Built-in Rust tools override this to `false` so searching
+    /// built-in tool schemas does not taint a session before any untrusted tool actually runs.
+    fn schema_is_untrusted(&self) -> bool {
+        self.returns_untrusted().unwrap_or(true)
+    }
     /// True when a call that is stopped still has something the model must hear: what it
     /// started may go on running (a command run as root cannot be killed from here), so it
     /// must not be started again. The loop then gives such a call a moment to end by itself
