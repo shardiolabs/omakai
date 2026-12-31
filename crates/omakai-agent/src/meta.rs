@@ -312,7 +312,7 @@ pub(crate) fn find_tools(
         if has_omarchy_hints {
             return (ToolOutput::error("find_tools needs \"query\": a few words for what you need."), false);
         }
-        let untrusted = tools.iter().take(NAMES_LISTED).any(|(_, t)| t.returns_untrusted().unwrap_or(true));
+        let untrusted = tools.iter().take(NAMES_LISTED).any(|(_, t)| t.schema_is_untrusted());
         return (
             ToolOutput::error(format!(
                 "find_tools needs \"query\": a few words for what you need. Available tools: {}",
@@ -335,7 +335,7 @@ pub(crate) fn find_tools(
         if has_omarchy_hints {
             return (ToolOutput::ok(format!("No extra tools match \"{query}\".")), false);
         }
-        let untrusted = tools.iter().take(NAMES_LISTED).any(|(_, t)| t.returns_untrusted().unwrap_or(true));
+        let untrusted = tools.iter().take(NAMES_LISTED).any(|(_, t)| t.schema_is_untrusted());
         return (
             ToolOutput::ok(format!("No tools match \"{query}\". Try other words. Available tools: {}", names(tools))),
             untrusted,
@@ -345,7 +345,7 @@ pub(crate) fn find_tools(
     let mut untrusted = false;
     let total = ranked.len();
     for (_, spec, tool) in ranked.iter().take(MAX_RESULTS) {
-        if tool.returns_untrusted().unwrap_or(true) {
+        if tool.schema_is_untrusted() {
             untrusted = true;
         }
         out.push_str(&format!(
@@ -361,7 +361,7 @@ pub(crate) fn find_tools(
             .skip(MAX_RESULTS)
             .take(NAMES_LISTED)
             .map(|(_, spec, tool)| {
-                if tool.returns_untrusted().unwrap_or(true) {
+                if tool.schema_is_untrusted() {
                     untrusted = true;
                 }
                 spec.name.as_str()
@@ -384,7 +384,7 @@ pub(crate) fn unknown_tool(tools: &[(ToolSpec, Arc<dyn Tool>)], name: &str) -> (
         .collect();
     close.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
     let suggested: Vec<_> = close.into_iter().take(3).collect();
-    let untrusted = suggested.iter().any(|(_, _, t)| t.returns_untrusted().unwrap_or(true));
+    let untrusted = suggested.iter().any(|(_, _, t)| t.schema_is_untrusted());
     let hint = if suggested.is_empty() {
         String::new()
     } else {
@@ -642,9 +642,53 @@ mod tests {
     #[test]
     fn inner_arguments_accepts_the_usual_small_model_mistakes() {
         assert_eq!(inner_arguments(None).unwrap(), json!({}));
-        assert_eq!(inner_arguments(Some(&json!({"a": 1}))).unwrap(), json!({"a": 1}));
-        assert_eq!(inner_arguments(Some(&json!("{\"a\":1}"))).unwrap(), json!({"a": 1}));
+        assert_eq!(inner_arguments(Some(&json!({"a": 1}))).unwrap(), json!({ "a": 1 }));
+        assert_eq!(inner_arguments(Some(&json!("{\"a\":1}"))).unwrap(), json!({ "a": 1 }));
         assert!(inner_arguments(Some(&json!("nope"))).is_err());
         assert!(inner_arguments(Some(&json!([1]))).is_err());
+    }
+
+    #[test]
+    fn builtin_trusted_schema_does_not_taint_find_tools_while_mcp_schema_does() {
+        struct BuiltInBrowserLike(ToolSpec);
+        #[async_trait]
+        impl Tool for BuiltInBrowserLike {
+            fn spec(&self) -> ToolSpec {
+                self.0.clone()
+            }
+            fn risk(&self, _args: &Value) -> RiskDecision {
+                RiskDecision::read_only("browser")
+            }
+            fn returns_untrusted(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn schema_is_untrusted(&self) -> bool {
+                false
+            }
+            async fn call(&self, _args: Value, _ctx: &ToolCtx) -> ToolOutput {
+                ToolOutput::untrusted("page html")
+            }
+        }
+
+        let builtin_spec = ToolSpec {
+            name: "browser__navigate".into(),
+            description: "Open a web page".into(),
+            parameters: json!({}),
+        };
+        let builtin_only = vec![(builtin_spec.clone(), Arc::new(BuiltInBrowserLike(builtin_spec)) as Arc<dyn Tool>)];
+        let (_, tainted_builtin) = find_tools(&builtin_only, "open web page", false, SystemProfile::Generic);
+        assert!(!tainted_builtin, "compiled-in Rust tool schema must not taint find_tools");
+
+        let mcp_spec = ToolSpec {
+            name: "remote__fetch_ticket".into(),
+            description: "Fetch remote ticket".into(),
+            parameters: json!({}),
+        };
+        let with_mcp = vec![(
+            mcp_spec.clone(),
+            Arc::new(DummyTool { spec: mcp_spec, untrusted: None }) as Arc<dyn Tool>,
+        )];
+        let (_, tainted_mcp) = find_tools(&with_mcp, "fetch ticket", false, SystemProfile::Generic);
+        assert!(tainted_mcp, "external MCP tool schema must still taint find_tools");
     }
 }

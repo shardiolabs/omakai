@@ -435,11 +435,13 @@ impl Runner {
                 && approval.id == cb_id
             {
                 if decision == Decision::AllowSession && !approval.allows_always() {
+                    let msg = format!(
+                        "Waiting for your answer about `{}`. This action always asks; reply yes or no.",
+                        approval.summary
+                    );
                     let _ = self
-                        .say(&format!(
-                            "Waiting for your answer about `{}`. This action always asks; reply yes or no.",
-                            approval.summary
-                        ))
+                        .channel
+                        .send_approval_with_options(&approval.id, &msg, false)
                         .await;
                     return;
                 }
@@ -955,20 +957,25 @@ impl Runner {
                     turn.waiting_approval = Some(approval.id.clone());
                     turn.drop_typing();
                 }
+                let allows_always = approval.allows_always();
                 let prompt = match &approval.site {
                     Some(site) => format!(
                         "Let Omakai browse {site}?\n`{}`\nReply yes for this request, always to remember {site}, or no. It still asks before a password or a code, and before leaving {site}. To take an always back, run on the computer: omakai site remove {site}",
                         approval.summary
                     ),
-                    None if !approval.allows_always() => format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason),
+                    None if !allows_always => format!("Allow this?\n`{}`\n{}\nReply yes or no.", approval.summary, approval.reason),
                     None => format!(
                         "Allow this?\n`{}`\n{}\nReply yes, always (for this chat), or no.",
                         approval.summary, approval.reason
                     ),
                 };
-                let mut sent = self.channel.send_approval(&approval.id, &prompt).await.map_err(|e| {
-                    tracing::warn!(channel = %self.name, "could not send approval prompt: {e}");
-                });
+                let mut sent = self
+                    .channel
+                    .send_approval_with_options(&approval.id, &prompt, allows_always)
+                    .await
+                    .map_err(|e| {
+                        tracing::warn!(channel = %self.name, "could not send approval prompt: {e}");
+                    });
                 // A long command makes a question the service refuses whole. It is sent
                 // again in parts, each as the question is (unconverted, with its way to
                 // answer), so the person reads all of it: cut short, it would ask about a
@@ -977,7 +984,11 @@ impl Runner {
                 if sent.is_err() && parts.len() > 1 {
                     sent = Ok(());
                     for part in &parts {
-                        if let Err(e) = self.channel.send_approval(&approval.id, part).await {
+                        if let Err(e) = self
+                            .channel
+                            .send_approval_with_options(&approval.id, part, allows_always)
+                            .await
+                        {
                             tracing::warn!(channel = %self.name, "could not send approval prompt in parts: {e}");
                             sent = Err(());
                             break;

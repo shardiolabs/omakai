@@ -143,6 +143,50 @@ impl SkillSource for FilteredSkills {
     }
 }
 
+/// Marks compiled-in Rust deferred tools (`browser__*`, `computer__*`, `recall__*`, etc.) as
+/// having trusted static schemas (`schema_is_untrusted() == false`), while keeping their runtime
+/// `returns_untrusted()` behavior intact when called.
+struct TrustedSchemaTool(Arc<dyn omakai_core::Tool>);
+
+#[async_trait::async_trait]
+impl omakai_core::Tool for TrustedSchemaTool {
+    fn spec(&self) -> omakai_core::ToolSpec {
+        self.0.spec()
+    }
+    fn risk(&self, args: &serde_json::Value) -> omakai_core::RiskDecision {
+        self.0.risk(args)
+    }
+    fn risk_in_session(&self, args: &serde_json::Value, session: &str) -> omakai_core::RiskDecision {
+        self.0.risk_in_session(args, session)
+    }
+    async fn call(&self, args: serde_json::Value, ctx: &omakai_core::ToolCtx) -> omakai_core::ToolOutput {
+        self.0.call(args, ctx).await
+    }
+    fn returns_untrusted(&self) -> Option<bool> {
+        self.0.returns_untrusted()
+    }
+    fn schema_is_untrusted(&self) -> bool {
+        false
+    }
+    fn reports_after_stop(&self) -> bool {
+        self.0.reports_after_stop()
+    }
+}
+
+struct TrustedSchemaProvider(Arc<dyn omakai_core::ToolProvider>);
+
+#[async_trait::async_trait]
+impl omakai_core::ToolProvider for TrustedSchemaProvider {
+    async fn tools(&self) -> Vec<Arc<dyn omakai_core::Tool>> {
+        self.0
+            .tools()
+            .await
+            .into_iter()
+            .map(|t| Arc::new(TrustedSchemaTool(t)) as Arc<dyn omakai_core::Tool>)
+            .collect()
+    }
+}
+
 /// The sources of deferred tools, in the order they are searched: the MCP servers, then
 /// Omakai's own (`built_in`: the browser, desktop control, the vault, session recall, the
 /// self tools; `spaces` when its tools are on). The MCP host goes through `Shadowed` with
@@ -153,8 +197,11 @@ fn deferred_tools(
     built_in: Vec<Arc<dyn omakai_core::ToolProvider>>,
     spaces: Option<Arc<dyn omakai_core::ToolProvider>>,
 ) -> Vec<Arc<dyn omakai_core::ToolProvider>> {
-    let mut own = built_in;
-    own.extend(spaces);
+    let own: Vec<Arc<dyn omakai_core::ToolProvider>> = built_in
+        .into_iter()
+        .chain(spaces)
+        .map(|p| Arc::new(TrustedSchemaProvider(p)) as Arc<dyn omakai_core::ToolProvider>)
+        .collect();
     let mut deferred: Vec<Arc<dyn omakai_core::ToolProvider>> = vec![Arc::new(self_tools::Shadowed::new(mcp, own.clone()))];
     deferred.extend(own);
     deferred
