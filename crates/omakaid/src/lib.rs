@@ -372,7 +372,8 @@ pub async fn build(mut config: Config) -> Result<Built> {
                 config.sandbox.clone(),
                 config.sudo.clone(),
             )
-            .with_untrusted_prefixes(config.approvals.untrusted_shell_prefixes.clone());
+            .with_untrusted_prefixes(config.approvals.untrusted_shell_prefixes.clone())
+            .with_read_only_prefixes(config.approvals.read_only_shell_prefixes.clone());
             let tools: Vec<Arc<dyn omakai_core::Tool>> = vec![Arc::new(shell)];
             let ctx_fn: ContextFn = Arc::new(|| Box::pin(omakai_shell::date_context()));
             (tools, None, ctx_fn)
