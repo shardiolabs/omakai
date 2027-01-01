@@ -175,6 +175,8 @@ struct Turn {
     next_typing: Option<tokio::time::Instant>,
     /// The refresh on its way. One at a time, so a slow service never has calls piling up.
     typing: Option<tokio::task::JoinHandle<()>>,
+    /// Live plan and step tracker for transports that support in-place progress cards.
+    progress: Option<TurnProgress>,
 }
 
 /// The browser tools after which the page may look different. Reading a page changes
@@ -200,6 +202,239 @@ const TYPING_LIMIT: Duration = Duration::from_secs(5);
 const MAX_QUEUED_MESSAGES: usize = 16;
 const QUEUE_FULL: &str = "That message was not taken up: too many are waiting. Send it again when this finishes.";
 const STILL_WORKING: &str = "Still working on your last message. Send stop to cancel it.";
+/// Maximum pre-tool assistant text bytes forwarded per step for plan extraction.
+const PROGRESS_STEP_DELTA_CAP: usize = 600;
+/// Delay before opening a progress card on a single-tool turn without pre-tool plan text.
+const PROGRESS_INITIAL_DELAY: Duration = Duration::from_millis(800);
+/// Minimum interval between non-sealed in-place progress edits.
+const PROGRESS_MIN_EDIT_GAP: Duration = Duration::from_millis(2000);
+/// Brief coalesce window after `ToolFinished` so back-to-back `ToolStarted` / `Done` share one edit.
+const PROGRESS_FINISH_COALESCE: Duration = Duration::from_millis(50);
+const MAX_PROGRESS_PLAN_NOTES: usize = 3;
+const MAX_PLAN_NOTE_CHARS: usize = 220;
+const MAX_STEP_LABEL_CHARS: usize = 72;
+const MAX_VISIBLE_SEGMENT_STEPS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepState {
+    Running,
+    Ok,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+struct ProgressStep {
+    call_id: String,
+    label: String,
+    state: StepState,
+}
+
+struct TurnProgress {
+    started_at: tokio::time::Instant,
+    step_text_buf: String,
+    plan_notes: Vec<String>,
+    steps: Vec<ProgressStep>,
+    segment_start: usize,
+    segment_card_open: bool,
+    dirty: bool,
+    last_sent_at: Option<tokio::time::Instant>,
+    next_flush: Option<tokio::time::Instant>,
+}
+
+impl TurnProgress {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            started_at: now,
+            step_text_buf: String::new(),
+            plan_notes: Vec::new(),
+            steps: Vec::new(),
+            segment_start: 0,
+            segment_card_open: false,
+            dirty: false,
+            last_sent_at: None,
+            next_flush: None,
+        }
+    }
+
+    fn elapsed_secs(&self, now: tokio::time::Instant) -> u64 {
+        now.saturating_duration_since(self.started_at).as_secs()
+    }
+
+    fn step_count(&self) -> usize {
+        self.steps.len().max(1)
+    }
+
+    fn has_running_segment_step(&self) -> bool {
+        self.steps[self.segment_start..]
+            .iter()
+            .any(|s| s.state == StepState::Running)
+    }
+
+    fn on_text_delta(&mut self, delta: &str) {
+        if self.step_text_buf.len() >= PROGRESS_STEP_DELTA_CAP || delta.is_empty() {
+            return;
+        }
+        let remaining = PROGRESS_STEP_DELTA_CAP - self.step_text_buf.len();
+        self.step_text_buf.push_str(clamp_str_bytes(delta, remaining));
+    }
+
+    fn capture_plan_note_from_buf(&mut self) {
+        let raw = std::mem::take(&mut self.step_text_buf);
+        let collapsed = collapse_whitespace(&raw);
+        if collapsed.is_empty() {
+            return;
+        }
+        let sanitized = sanitize_progress_text(&collapsed);
+        let note = truncate_chars(sanitized.trim(), MAX_PLAN_NOTE_CHARS);
+        if note.is_empty() || self.plan_notes.iter().any(|existing| existing == &note) {
+            return;
+        }
+        if self.plan_notes.len() >= MAX_PROGRESS_PLAN_NOTES {
+            self.plan_notes.remove(1);
+        }
+        self.plan_notes.push(note);
+    }
+
+    fn on_tool_started(
+        &mut self,
+        call_id: &str,
+        tool: &str,
+        summary: &str,
+        agent: Option<u32>,
+        now: tokio::time::Instant,
+    ) {
+        self.capture_plan_note_from_buf();
+        let label = format_progress_step(tool, summary, agent);
+        self.steps.push(ProgressStep {
+            call_id: call_id.to_string(),
+            label,
+            state: StepState::Running,
+        });
+        self.dirty = true;
+        let earliest = self
+            .last_sent_at
+            .map_or(now, |last| (last + PROGRESS_MIN_EDIT_GAP).max(now));
+        if !self.plan_notes.is_empty() || self.steps.len() >= 2 || self.segment_card_open {
+            self.next_flush = Some(earliest);
+        } else {
+            let delayed = now + PROGRESS_INITIAL_DELAY;
+            self.next_flush = Some(self.next_flush.map_or(delayed, |cur| cur.min(delayed)).max(earliest));
+        }
+    }
+
+    fn on_tool_finished(&mut self, call_id: &str, ok: bool, now: tokio::time::Instant) {
+        if let Some(step) = self.steps.iter_mut().rev().find(|s| s.call_id == call_id) {
+            step.state = if ok { StepState::Ok } else { StepState::Failed };
+            if self.segment_card_open {
+                self.dirty = true;
+                let min_gap = self
+                    .last_sent_at
+                    .map_or(now, |last| last + PROGRESS_MIN_EDIT_GAP);
+                let target = min_gap.max(now + PROGRESS_FINISH_COALESCE);
+                self.next_flush = Some(
+                    self.next_flush
+                        .map_or(target, |cur| cur.min(target).max(min_gap)),
+                );
+            }
+        }
+    }
+
+    fn mark_running_ok(&mut self) {
+        for step in &mut self.steps[self.segment_start..] {
+            if step.state == StepState::Running {
+                step.state = StepState::Ok;
+            }
+        }
+    }
+
+    fn mark_running_failed(&mut self) {
+        for step in &mut self.steps[self.segment_start..] {
+            if step.state == StepState::Running {
+                step.state = StepState::Failed;
+            }
+        }
+    }
+
+    fn seal_segment(&mut self) {
+        self.segment_card_open = false;
+        self.dirty = false;
+        self.last_sent_at = None;
+        self.next_flush = None;
+        self.segment_start = self
+            .steps
+            .iter()
+            .position(|s| s.state == StepState::Running)
+            .unwrap_or(self.steps.len());
+    }
+
+    fn render_working(&self, now: tokio::time::Instant) -> String {
+        self.render_custom_step_header("Working on it", now)
+    }
+
+    fn render_custom_step_header(&self, prefix: &str, now: tokio::time::Instant) -> String {
+        let header = format!(
+            "{prefix} · step {} ({}s)",
+            self.step_count(),
+            self.elapsed_secs(now)
+        );
+        self.render_with_header(&header)
+    }
+
+    fn render_done(&self, now: tokio::time::Instant) -> String {
+        let n = self.step_count();
+        let noun = if n == 1 { "1 step".to_string() } else { format!("{n} steps") };
+        let header = format!("✓ Done · {noun} ({}s)", self.elapsed_secs(now));
+        self.render_with_header(&header)
+    }
+
+    fn render_cancelled(&self, now: tokio::time::Instant) -> String {
+        let header = format!(
+            "⏹ Stopped · step {} ({}s)",
+            self.step_count(),
+            self.elapsed_secs(now)
+        );
+        self.render_with_header(&header)
+    }
+
+    fn render_failed(&self, now: tokio::time::Instant) -> String {
+        let header = format!(
+            "✗ Failed at step {} ({}s)",
+            self.step_count(),
+            self.elapsed_secs(now)
+        );
+        self.render_with_header(&header)
+    }
+
+    fn render_with_header(&self, header: &str) -> String {
+        let mut out = String::from(header);
+        for note in &self.plan_notes {
+            out.push_str("\nPlan: ");
+            out.push_str(note);
+        }
+        let segment_steps = &self.steps[self.segment_start..];
+        if !segment_steps.is_empty() {
+            out.push('\n');
+            if segment_steps.len() > MAX_VISIBLE_SEGMENT_STEPS {
+                let earlier = segment_steps.len() - MAX_VISIBLE_SEGMENT_STEPS;
+                let noun = if earlier == 1 { "step" } else { "steps" };
+                out.push_str(&format!("\n… {earlier} earlier {noun} completed"));
+            }
+            let visible_start = segment_steps.len().saturating_sub(MAX_VISIBLE_SEGMENT_STEPS);
+            for step in &segment_steps[visible_start..] {
+                let icon = match step.state {
+                    StepState::Ok => '✓',
+                    StepState::Failed => '✗',
+                    StepState::Running => '⋯',
+                };
+                out.push('\n');
+                out.push(icon);
+                out.push(' ');
+                out.push_str(&step.label);
+            }
+        }
+        out
+    }
+}
 
 impl Turn {
     fn actively_working(&self) -> bool {
@@ -240,6 +475,19 @@ impl Turn {
         self.drop_picture();
         self.drop_typing();
         self.preview_due = false;
+        if let Some(progress) = &mut self.progress {
+            progress.next_flush = None;
+        }
+    }
+
+    fn resume_progress_after_wait(&mut self) {
+        if let Some(progress) = &mut self.progress
+            && !progress.segment_card_open
+            && progress.has_running_segment_step()
+        {
+            progress.dirty = true;
+            progress.next_flush = Some(tokio::time::Instant::now() + PROGRESS_INITIAL_DELAY);
+        }
     }
 }
 
@@ -280,6 +528,17 @@ impl Runner {
                     None => std::future::pending().await,
                 }
             };
+            let progress_due = turn
+                .as_ref()
+                .filter(|t| t.actively_working())
+                .and_then(|t| t.progress.as_ref())
+                .and_then(|p| p.next_flush);
+            let progress_wait = async {
+                match progress_due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = stop.cancelled() => break,
                 Some(note) = notes.recv() => self.on_note(note, &mut turn, &mut conv, &mut inbox, &notes_tx).await,
@@ -287,6 +546,11 @@ impl Runner {
                 _ = typing_wait => {
                     if let Some(running) = turn.as_mut() {
                         self.ping_working(running);
+                    }
+                }
+                _ = progress_wait => {
+                    if let Some(running) = turn.as_mut() {
+                        self.flush_progress_if_due(running).await;
                     }
                 }
             }
@@ -337,6 +601,85 @@ impl Runner {
             }
         }
         Ok(())
+    }
+
+    fn on_progress_err(&self, err: ChannelError) {
+        tracing::warn!(channel = %self.name, "could not update live turn progress: {err}");
+        if let ChannelError::Unauthorized(why) = err {
+            let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+            live.state = "key rejected".into();
+            live.detail = Some(why);
+        }
+    }
+
+    async fn flush_progress_if_due(&self, running: &mut Turn) {
+        if !running.actively_working() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let Some(progress) = running.progress.as_mut() else {
+            return;
+        };
+        if !progress.dirty {
+            progress.next_flush = None;
+            return;
+        }
+        let Some(due) = progress.next_flush else {
+            return;
+        };
+        if now < due {
+            return;
+        }
+        if let Some(last) = progress.last_sent_at {
+            let earliest = last + PROGRESS_MIN_EDIT_GAP;
+            if now < earliest {
+                progress.next_flush = Some(earliest);
+                return;
+            }
+        }
+        let text = progress.render_working(now);
+        match self.channel.send_progress(&text, false).await {
+            Ok(()) => {
+                let sent_at = tokio::time::Instant::now();
+                progress.segment_card_open = true;
+                progress.dirty = false;
+                progress.last_sent_at = Some(sent_at);
+                progress.next_flush = None;
+            }
+            Err(e) => {
+                progress.next_flush = Some(tokio::time::Instant::now() + PROGRESS_MIN_EDIT_GAP);
+                self.on_progress_err(e);
+            }
+        }
+    }
+
+    async fn seal_progress_for_interruption(
+        &self,
+        running: &mut Turn,
+        open_if_meaningful: bool,
+        header_prefix: &str,
+    ) {
+        let Some(progress) = running.progress.as_mut() else {
+            return;
+        };
+        progress.step_text_buf.clear();
+        let should_show = progress.segment_card_open
+            || (open_if_meaningful && (!progress.plan_notes.is_empty() || progress.steps.len() >= 2));
+        if !should_show {
+            progress.next_flush = None;
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let text = progress.render_custom_step_header(header_prefix, now);
+        if !progress.segment_card_open
+            && let Err(e) = self.channel.send_progress(&text, false).await
+        {
+            self.on_progress_err(e);
+        }
+        if let Err(e) = self.channel.send_progress(&text, true).await {
+            self.on_progress_err(e);
+        }
+        progress.seal_segment();
     }
 
     /// Answer `/mode [ask|auto|bypass]` sent in the chat. Writable channels can switch freely
@@ -450,6 +793,7 @@ impl Runner {
                 }
                 running.asking = None;
                 running.waiting_approval = None;
+                running.resume_progress_after_wait();
                 self.ping_working(running);
             }
             return;
@@ -517,6 +861,7 @@ impl Runner {
                         }
                         running.asking = None;
                         running.waiting_approval = None;
+                        running.resume_progress_after_wait();
                         self.ping_working(running);
                     }
                     None if !has_media && matches!(word, "stop" | "cancel" | "/stop") => {
@@ -778,25 +1123,35 @@ impl Runner {
             unattended: None,
             asking: Some(asking),
         };
+        let supports_progress = self.channel.supports_progress();
         let (events_tx, mut events) = mpsc::channel::<Event>(256);
         let forward = {
             let notes = notes.clone();
             tokio::spawn(async move {
+                let mut step_delta_bytes = 0usize;
                 while let Some(event) = events.recv().await {
-                    // Only what the chat acts on: the text arrives whole at the end.
-                    if matches!(
-                        event,
+                    match &event {
+                        Event::TextDelta { text } => {
+                            if supports_progress && step_delta_bytes < PROGRESS_STEP_DELTA_CAP && !text.is_empty() {
+                                step_delta_bytes = step_delta_bytes.saturating_add(text.len());
+                                let _ = notes.send(Note::Event(event)).await;
+                            }
+                        }
+                        Event::ToolStarted { .. } | Event::Steered { .. } => {
+                            step_delta_bytes = 0;
+                            let _ = notes.send(Note::Event(event)).await;
+                        }
+                        // Only what the chat acts on: the final text arrives whole at the end.
                         Event::Session { .. }
-                            | Event::ApprovalRequested { .. }
-                            | Event::ApprovalResolved { .. }
-                            | Event::SecretRequested { .. }
-                            | Event::SecretResolved { .. }
-                            | Event::ToolStarted { .. }
-                            | Event::ToolFinished { .. }
-                            | Event::Steered { .. }
-                            | Event::SteerReturned { .. }
-                    ) {
-                        let _ = notes.send(Note::Event(event)).await;
+                        | Event::ApprovalRequested { .. }
+                        | Event::ApprovalResolved { .. }
+                        | Event::SecretRequested { .. }
+                        | Event::SecretResolved { .. }
+                        | Event::ToolFinished { .. }
+                        | Event::SteerReturned { .. } => {
+                            let _ = notes.send(Note::Event(event)).await;
+                        }
+                        _ => {}
                     }
                 }
             })
@@ -808,6 +1163,7 @@ impl Runner {
             let _ = forward.await;
             let _ = notes.send(Note::Done(result)).await;
         });
+        let progress = supports_progress.then(|| TurnProgress::new(tokio::time::Instant::now()));
         let mut running = Turn {
             generation,
             cancel,
@@ -828,6 +1184,7 @@ impl Runner {
             had_audio,
             next_typing: None,
             typing: None,
+            progress,
         };
         self.ping_working(&mut running);
         *turn = Some(running);
@@ -866,13 +1223,36 @@ impl Runner {
                     }
                 }
             }
+            Note::Event(Event::TextDelta { text }) => {
+                if let Some(running) = turn
+                    && let Some(progress) = &mut running.progress
+                {
+                    progress.on_text_delta(&text);
+                }
+            }
             Note::Event(Event::Steered { answer, .. }) => {
                 // The turn goes on after an answer, and its reply will hold only the last
                 // one. This one is sent now: the next may refer to it.
+                if let Some(running) = turn
+                    && let Some(progress) = &mut running.progress
+                {
+                    progress.step_text_buf.clear();
+                }
                 let answer = answer.trim();
                 if !answer.is_empty() {
                     if let Some(running) = turn {
                         running.drop_typing();
+                        if let Some(progress) = &mut running.progress
+                            && progress.segment_card_open
+                        {
+                            let now = tokio::time::Instant::now();
+                            progress.mark_running_ok();
+                            let sealed_text = progress.render_done(now);
+                            if let Err(e) = self.channel.send_progress(&sealed_text, true).await {
+                                self.on_progress_err(e);
+                            }
+                            progress.seal_segment();
+                        }
                     }
                     let _ = self.say(answer).await;
                     if let Some(running) = turn {
@@ -899,6 +1279,7 @@ impl Runner {
                     if let Some(session) = &running.session {
                         withdrawn |= !self.host.unsteer(&self.name, session).is_empty();
                     }
+                    self.seal_progress_for_interruption(running, false, "Waiting for credentials").await;
                     running.waiting_secret = true;
                     running.drop_typing();
                     if url.is_some() {
@@ -937,6 +1318,7 @@ impl Runner {
                     let _ = self.say(msg).await;
                 }
                 if let Some(running) = turn {
+                    running.resume_progress_after_wait();
                     self.ping_working(running);
                 }
             }
@@ -949,11 +1331,15 @@ impl Runner {
                     turn.preview_due = true;
                 }
                 if self.read_only {
+                    if let Some(turn) = turn {
+                        self.seal_progress_for_interruption(turn, false, "Working on it").await;
+                    }
                     let _ = self.host.answer(&approval.id, Decision::Deny);
                     let _ = self.say(&format!("Blocked (read-only channel): `{}`.", approval.summary)).await;
                     return;
                 }
                 if let Some(turn) = turn {
+                    self.seal_progress_for_interruption(turn, true, "Waiting for approval").await;
                     turn.waiting_approval = Some(approval.id.clone());
                     turn.drop_typing();
                 }
@@ -1050,11 +1436,17 @@ impl Runner {
                     // Not yet answered in this chat: the work goes on from here.
                     if running.waiting_approval.as_deref() == Some(approval_id.as_str()) {
                         running.waiting_approval = None;
+                        running.resume_progress_after_wait();
                         self.ping_working(running);
                     }
                 }
             }
-            Note::Event(Event::ToolStarted { call_id, tool, summary, .. }) => {
+            Note::Event(Event::ToolStarted { call_id, tool, summary, agent }) => {
+                if let Some(running) = turn
+                    && let Some(progress) = &mut running.progress
+                {
+                    progress.on_tool_started(&call_id, &tool, &summary, agent, tokio::time::Instant::now());
+                }
                 if self.live_browser_active()
                     && tool.starts_with("browser__")
                     && let Some(turn) = turn
@@ -1068,11 +1460,22 @@ impl Runner {
                     }
                 }
                 if tool.starts_with("computer__") && !conv.desktop_link_sent {
+                    if self.host.desktop_view_url(&self.name, !self.read_only).is_some()
+                        && let Some(running) = turn
+                    {
+                        self.seal_progress_for_interruption(running, false, "Working on it").await;
+                    }
                     self.send_live_desktop_link(conv).await;
+                }
+                if let Some(running) = turn {
+                    self.flush_progress_if_due(running).await;
                 }
             }
             Note::Event(Event::ToolFinished { call_id, ok, .. }) => {
                 let Some(turn) = turn else { return };
+                if let Some(progress) = &mut turn.progress {
+                    progress.on_tool_finished(&call_id, ok, tokio::time::Instant::now());
+                }
                 if turn.close_live_calls.remove(&call_id) {
                     if ok {
                         turn.close_live = true;
@@ -1119,6 +1522,10 @@ impl Runner {
                         self.host.set_browser_activity("Completed");
                     }
                 }
+                let stopped_cancelled = matches!(
+                    &result,
+                    Ok(Reply::Turn { stopped: omakai_proto::StopReason::Cancelled, .. })
+                );
                 let mut leftover_steers = Vec::new();
                 let mut returned = Vec::new();
                 let mut had_audio = false;
@@ -1152,12 +1559,25 @@ impl Runner {
                     if !was_cancelled && done.sent_live_link().await {
                         self.set_live_link(conv, true);
                     }
+                    if let Some(mut progress) = done.progress.take()
+                        && progress.segment_card_open
+                    {
+                        let now = tokio::time::Instant::now();
+                        let final_text = if was_cancelled || stopped_cancelled {
+                            progress.render_cancelled(now)
+                        } else if result.is_err() {
+                            progress.mark_running_failed();
+                            progress.render_failed(now)
+                        } else {
+                            progress.mark_running_ok();
+                            progress.render_done(now)
+                        };
+                        if let Err(e) = self.channel.send_progress(&final_text, true).await {
+                            self.on_progress_err(e);
+                        }
+                    }
                 }
                 let ok_turn = result.is_ok();
-                let stopped_cancelled = matches!(
-                    &result,
-                    Ok(Reply::Turn { stopped: omakai_proto::StopReason::Cancelled, .. })
-                );
                 match result {
                     // A stopped turn has no answer: what it holds is the last thing the
                     // model said before the stop, which the chat was already sent or which
@@ -1660,5 +2080,1019 @@ fn browser_activity_label(tool: &str, summary: &str) -> String {
         "browser__snapshot" => "Reading page...".into(),
         "browser__tabs" => "Checking tabs...".into(),
         _ => "Browsing...".into(),
+    }
+}
+
+fn clamp_str_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    if keep == 0 {
+        return "…".to_string();
+    }
+    match text.char_indices().nth(keep) {
+        Some((idx, _)) => format!("{}…", text[..idx].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+fn is_secret_stop_char(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';' | '@')
+}
+
+fn is_query_stop_char(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '>')
+}
+
+fn take_secret_token(s: &str) -> usize {
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        if is_secret_stop_char(ch) {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    end
+}
+
+const SECRET_PREFIXES: [&str; 15] = [
+    "github_pat_",
+    "osk_live_",
+    "osk_test_",
+    "tsk_live_",
+    "tsk_test_",
+    "csk_live_",
+    "csk_test_",
+    "thk_live_",
+    "thk_test_",
+    "dpl_live_",
+    "dpl_test_",
+    "sk_live_",
+    "sk_test_",
+    "whsec_",
+    "ghp_",
+];
+
+/// Redact credentials, API keys, bearer headers, and URL query strings from progress notes
+/// and tool summaries before displaying them in chat.
+pub(crate) fn sanitize_progress_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let prev_alnum = text[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let scheme_len = if rest.starts_with("https://") { 8 } else { 7 };
+            let after_scheme = &rest[scheme_len..];
+            let authority_end = after_scheme
+                .char_indices()
+                .find(|&(_, c)| matches!(c, '/' | '?' | '#') || is_query_stop_char(c))
+                .map_or(after_scheme.len(), |(idx, _)| idx);
+            if let Some(at_pos) = after_scheme[..authority_end].rfind('@')
+                && at_pos > 0
+            {
+                out.push_str(&rest[..scheme_len]);
+                out.push_str("<redacted>@");
+                i += scheme_len + at_pos + 1;
+                continue;
+            }
+        }
+
+        if !prev_alnum
+            && rest
+                .as_bytes()
+                .get(..14)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"authorization:"))
+        {
+            let mut cur = 14;
+            while rest[cur..].starts_with(' ') || rest[cur..].starts_with('\t') {
+                cur += 1;
+            }
+            let first_len = take_secret_token(&rest[cur..]);
+            if first_len > 0 {
+                let scheme = &rest[cur..cur + first_len];
+                let is_auth_scheme = [
+                    "bearer", "basic", "token", "apikey", "api-key", "bot", "digest",
+                ]
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s));
+                let after_scheme_slice = &rest[cur + first_len..];
+                if is_auth_scheme
+                    && (after_scheme_slice.starts_with(' ') || after_scheme_slice.starts_with('\t'))
+                {
+                    let mut cred_start = cur + first_len;
+                    while rest[cred_start..].starts_with(' ') || rest[cred_start..].starts_with('\t') {
+                        cred_start += 1;
+                    }
+                    let cred_len = take_secret_token(&rest[cred_start..]);
+                    if cred_len > 0 {
+                        out.push_str("Authorization: ");
+                        out.push_str(scheme);
+                        out.push_str(" <redacted>");
+                        i += cred_start + cred_len;
+                        continue;
+                    }
+                }
+                out.push_str("Authorization: <redacted>");
+                i += cur + first_len;
+                continue;
+            }
+        }
+
+        if !prev_alnum
+            && rest.starts_with("Bearer")
+            && (rest[6..].starts_with(' ') || rest[6..].starts_with('\t'))
+        {
+            let mut cur = 6;
+            while rest[cur..].starts_with(' ') || rest[cur..].starts_with('\t') {
+                cur += 1;
+            }
+            let tok_len = take_secret_token(&rest[cur..]);
+            if tok_len > 0 {
+                out.push_str("Bearer <redacted>");
+                i += cur + tok_len;
+                continue;
+            }
+        }
+
+        if !prev_alnum {
+            if let Some(prefix) = SECRET_PREFIXES.iter().copied().find(|p| rest.starts_with(p)) {
+                let tok_len = take_secret_token(&rest[prefix.len()..]);
+                if tok_len > 0 {
+                    out.push_str("<redacted>");
+                    i += prefix.len() + tok_len;
+                    continue;
+                }
+            }
+            if let Some(after_sk) = rest.strip_prefix("sk-") {
+                let key_len = after_sk
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                    .count();
+                if key_len >= 12 {
+                    out.push_str("<redacted>");
+                    i += 3 + key_len;
+                    continue;
+                }
+            }
+        }
+
+        if let Some(after_q) = rest.strip_prefix('?') {
+            let mut q_len = 0;
+            for (idx, ch) in after_q.char_indices() {
+                if is_query_stop_char(ch) {
+                    break;
+                }
+                q_len = idx + ch.len_utf8();
+            }
+            let query = &after_q[..q_len];
+            if !query.is_empty()
+                && query
+                    .chars()
+                    .any(|c| c.is_ascii_alphanumeric() || matches!(c, '=' | '&' | '%'))
+            {
+                out.push_str("?<redacted>");
+                i += 1 + q_len;
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().unwrap_or_default();
+        if ch == '\0' && !rest.starts_with('\0') {
+            break;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_shell_body_args(collapsed: &str) -> String {
+    let is_body_flag_tail = |tail: &str| -> bool {
+        if tail.is_empty() || tail.starts_with(' ') || tail.starts_with('=') {
+            return true;
+        }
+        if let Some(after_file) = tail.strip_prefix("-file") {
+            return after_file.is_empty() || after_file.starts_with(' ') || after_file.starts_with('=');
+        }
+        false
+    };
+    if let Some(tail) = collapsed.strip_prefix("--body")
+        && is_body_flag_tail(tail)
+    {
+        return "…".to_string();
+    }
+    let mut search_from = 0;
+    while let Some(rel) = collapsed[search_from..].find(" --body") {
+        let idx = search_from + rel;
+        let tail = &collapsed[idx + " --body".len()..];
+        if is_body_flag_tail(tail) {
+            let head = collapsed[..idx].trim_end();
+            return if head.is_empty() { "…".to_string() } else { format!("{head} …") };
+        }
+        search_from = idx + " --body".len();
+    }
+    collapsed.to_string()
+}
+
+/// Format a phone-friendly, secret-safe single-line label for a running or finished tool step.
+pub(crate) fn format_progress_step(tool: &str, summary: &str, agent: Option<u32>) -> String {
+    let base = match tool {
+        "load_skill" => {
+            let collapsed = collapse_whitespace(summary);
+            let name = collapsed
+                .strip_prefix("load_skill")
+                .map(str::trim)
+                .unwrap_or(collapsed.as_str());
+            if name.is_empty() {
+                "Load skill".to_string()
+            } else {
+                let clean = sanitize_progress_text(name);
+                truncate_chars(&format!("Load skill {clean}"), MAX_STEP_LABEL_CHARS)
+            }
+        }
+        "find_tools" => {
+            let collapsed = collapse_whitespace(summary);
+            let query = collapsed
+                .strip_prefix("find_tools")
+                .map(str::trim)
+                .unwrap_or(collapsed.as_str());
+            if query.is_empty() {
+                "Search tools".to_string()
+            } else {
+                let clean = sanitize_progress_text(query);
+                truncate_chars(&format!("Search tools: {clean}"), MAX_STEP_LABEL_CHARS)
+            }
+        }
+        "shell" => {
+            let first_line = summary.lines().next().unwrap_or("");
+            let before_pipe = first_line.split('|').next().unwrap_or("");
+            let primary = collapse_whitespace(before_pipe);
+            let raw_cmd = if primary.is_empty() {
+                let fallback = collapse_whitespace(first_line);
+                if fallback.is_empty() { "shell".to_string() } else { fallback }
+            } else {
+                primary
+            };
+            let stripped = strip_shell_body_args(&raw_cmd);
+            let sanitized = sanitize_progress_text(&stripped);
+            let capped_cmd = truncate_chars(sanitized.trim(), MAX_STEP_LABEL_CHARS);
+            format!("Run: {capped_cmd}")
+        }
+        t if t.starts_with("browser__") => browser_activity_label(t, summary),
+        _ => {
+            let collapsed = collapse_whitespace(summary);
+            let raw = if collapsed.is_empty() { tool } else { collapsed.as_str() };
+            let sanitized = sanitize_progress_text(raw);
+            truncate_chars(sanitized.trim(), MAX_STEP_LABEL_CHARS)
+        }
+    };
+    match agent {
+        Some(n) => format!("[agent #{n}] {base}"),
+        None => base,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use omakai_proto::{Approval, SecretRequest, StopReason};
+
+    #[test]
+    fn sanitize_and_format_progress_steps_redact_secrets_strip_pipes_and_bodies_and_cap_length() {
+        let raw_plan = concat!(
+            "Call https://api.example.com/v1/hooks?token=secret_q&id=7 with ",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig, ",
+            "Authorization: Basic dXNlcjpwYXNz, ",
+            "sk_live_1111, osk_test_2222, tsk_live_3333, csk_test_4444, ",
+            "thk_live_5555, dpl_test_6666, sk-proj-1234567890abcdef, ",
+            "ghp_7777, github_pat_8888, and whsec_9999 while keeping sk-learn and Check?"
+        );
+        let cleaned = sanitize_progress_text(raw_plan);
+        for leaked in [
+            "secret_q",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "dXNlcjpwYXNz",
+            "sk_live_1111",
+            "osk_test_2222",
+            "tsk_live_3333",
+            "csk_test_4444",
+            "thk_live_5555",
+            "dpl_test_6666",
+            "1234567890abcdef",
+            "ghp_7777",
+            "github_pat_8888",
+            "whsec_9999",
+        ] {
+            assert!(!cleaned.contains(leaked), "leaked `{leaked}` in `{cleaned}`");
+        }
+        assert!(cleaned.contains("https://api.example.com/v1/hooks?<redacted>"), "{cleaned}");
+        assert!(cleaned.contains("sk-learn"), "short non-key `sk-learn` should stay readable: {cleaned}");
+        assert!(cleaned.ends_with("Check?"), "{cleaned}");
+
+        // Shell: primary command before `|` or newline, `--body` / `--body-file` stripped, whitespace collapsed, <= 72 chars.
+        let gh_cmd = "gh   issue   create --repo org/repo --title \"Fix crash\" --body \"sensitive body text ghp_leak\" | jq .url\nrm -rf /tmp/x";
+        assert_eq!(
+            format_progress_step("shell", gh_cmd, None),
+            "Run: gh issue create --repo org/repo --title \"Fix crash\" …"
+        );
+        let body_file_cmd = "gh pr create --draft --body-file=/tmp/pr.md";
+        assert_eq!(
+            format_progress_step("shell", body_file_cmd, Some(2)),
+            "[agent #2] Run: gh pr create --draft …"
+        );
+        let long_shell = format!("python3 scripts/run_check.py --flag {}", "α".repeat(90));
+        let formatted_long = format_progress_step("shell", &long_shell, None);
+        assert!(formatted_long.starts_with("Run: python3 scripts/run_check.py"));
+        assert!(
+            formatted_long.strip_prefix("Run: ").unwrap().chars().count() <= MAX_STEP_LABEL_CHARS,
+            "{formatted_long}"
+        );
+
+        // Other humanized tools.
+        assert_eq!(
+            format_progress_step("load_skill", "load_skill omarchy-themes", None),
+            "Load skill omarchy-themes"
+        );
+        assert_eq!(
+            format_progress_step("find_tools", "find_tools create github issue", None),
+            "Search tools: create github issue"
+        );
+        assert_eq!(
+            format_progress_step("browser__navigate", "navigate https://docs.example.org/path?secret=1", None),
+            "Opening docs.example.org..."
+        );
+    }
+
+    #[test]
+    fn turn_progress_truncates_long_step_lists_with_earlier_summary() {
+        let t0 = tokio::time::Instant::now();
+        let mut p = TurnProgress::new(t0);
+        p.on_text_delta("Inspect 10 endpoints and report health.");
+        for i in 1..=10 {
+            let cid = format!("c{i}");
+            p.on_tool_started(&cid, "shell", &format!("echo step {i}"), None, t0);
+            p.on_tool_finished(&cid, i != 9, t0);
+        }
+        let rendered = p.render_done(t0 + Duration::from_secs(4));
+        assert!(rendered.starts_with("✓ Done · 10 steps (4s)\nPlan: Inspect 10 endpoints and report health.\n\n… 2 earlier steps completed\n"), "{rendered}");
+        assert!(!rendered.contains("echo step 1\n") && !rendered.contains("echo step 2\n"), "{rendered}");
+        assert!(rendered.contains("✓ Run: echo step 3"), "{rendered}");
+        assert!(rendered.contains("✗ Run: echo step 9"), "{rendered}");
+        assert!(rendered.contains("✓ Run: echo step 10"), "{rendered}");
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum OutEvent {
+        Progress { card_id: usize, is_edit: bool, sealed: bool, text: String },
+        Approval(String),
+        Secret(String),
+        Message(String),
+    }
+
+    struct MockProgressChannel {
+        rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Inbound>>,
+        events: Mutex<Vec<OutEvent>>,
+        active_card: Mutex<Option<usize>>,
+        next_card_id: Mutex<usize>,
+        notify: tokio::sync::Notify,
+    }
+
+    impl MockProgressChannel {
+        fn new(rx: mpsc::UnboundedReceiver<Inbound>) -> Self {
+            Self {
+                rx: tokio::sync::Mutex::new(rx),
+                events: Mutex::new(Vec::new()),
+                active_card: Mutex::new(None),
+                next_card_id: Mutex::new(0),
+                notify: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn snapshot(&self) -> Vec<OutEvent> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Channel for MockProgressChannel {
+        async fn receive(&self) -> Result<Vec<Inbound>, ChannelError> {
+            match self.rx.lock().await.recv().await {
+                Some(m) => Ok(vec![m]),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn send(&self, text: &str) -> Result<(), ChannelError> {
+            self.events.lock().unwrap().push(OutEvent::Message(text.to_string()));
+            self.notify.notify_waiters();
+            Ok(())
+        }
+
+        async fn send_approval_with_options(
+            &self,
+            _approval_id: &str,
+            text: &str,
+            _allows_always: bool,
+        ) -> Result<(), ChannelError> {
+            self.events.lock().unwrap().push(OutEvent::Approval(text.to_string()));
+            self.notify.notify_waiters();
+            Ok(())
+        }
+
+        async fn send_secret_card(&self, request: &SecretRequest, _url: Option<&str>) -> Result<(), ChannelError> {
+            self.events.lock().unwrap().push(OutEvent::Secret(request.prompt.clone()));
+            self.notify.notify_waiters();
+            Ok(())
+        }
+
+        fn supports_progress(&self) -> bool {
+            true
+        }
+
+        fn begin_turn(&self) {
+            *self.active_card.lock().unwrap() = None;
+        }
+
+        async fn send_progress(&self, text: &str, seal: bool) -> Result<(), ChannelError> {
+            let mut active = self.active_card.lock().unwrap();
+            let (card_id, is_edit) = match *active {
+                Some(id) => (id, true),
+                None if seal => return Ok(()),
+                None => {
+                    let mut next = self.next_card_id.lock().unwrap();
+                    *next += 1;
+                    *active = Some(*next);
+                    (*next, false)
+                }
+            };
+            if seal {
+                *active = None;
+            }
+            drop(active);
+            self.events.lock().unwrap().push(OutEvent::Progress {
+                card_id,
+                is_edit,
+                sealed: seal,
+                text: text.to_string(),
+            });
+            self.notify.notify_waiters();
+            Ok(())
+        }
+    }
+
+    struct ScriptedHost {
+        answered: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Host for ScriptedHost {
+        async fn prompt(
+            &self,
+            _channel: &str,
+            params: PromptParams,
+            events: mpsc::Sender<Event>,
+            cancel: CancellationToken,
+        ) -> Result<Reply, String> {
+            let session = "s-prog".to_string();
+            let _ = events.send(Event::Session { session: session.clone() }).await;
+            match params.text.as_str() {
+                "quick" => {
+                    for chunk in ["Hello! ", "No tools needed for this quick answer. ".repeat(30).as_str()] {
+                        let _ = events.send(Event::TextDelta { text: chunk.to_string() }).await;
+                    }
+                    Ok(Reply::Turn {
+                        session,
+                        text: "Hello! Quick answer.".into(),
+                        stopped: StopReason::Done,
+                        refused_calls: 0,
+                        failed_calls: 0,
+                    })
+                }
+                "three-steps" => {
+                    let _ = events
+                        .send(Event::TextDelta {
+                            text: "I will load the skill, inspect disk usage, and clean the cache.".into(),
+                        })
+                        .await;
+                    let _ = events
+                        .send(Event::ToolStarted {
+                            call_id: "c1".into(),
+                            tool: "load_skill".into(),
+                            summary: "load_skill disk-cleanup".into(),
+                            agent: None,
+                        })
+                        .await;
+                    let _ = events
+                        .send(Event::ToolFinished {
+                            call_id: "c1".into(),
+                            ok: true,
+                            preview: "SENSITIVE_SKILL_PREVIEW_NEVER_SHOW".into(),
+                            agent: None,
+                        })
+                        .await;
+                    let _ = events
+                        .send(Event::ToolStarted {
+                            call_id: "c2".into(),
+                            tool: "shell".into(),
+                            summary: "curl -H 'Authorization: Bearer sk_live_SECRET99' https://api.io/s?api_key=leak | head -n 5".into(),
+                            agent: None,
+                        })
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(2100)).await;
+                    let _ = events
+                        .send(Event::ToolFinished {
+                            call_id: "c2".into(),
+                            ok: true,
+                            preview: "SENSITIVE_STDOUT_PREVIEW_NEVER_SHOW".into(),
+                            agent: None,
+                        })
+                        .await;
+                    let _ = events
+                        .send(Event::ToolStarted {
+                            call_id: "c3".into(),
+                            tool: "find_tools".into(),
+                            summary: "find_tools notify desktop".into(),
+                            agent: None,
+                        })
+                        .await;
+                    let _ = events
+                        .send(Event::ToolFinished {
+                            call_id: "c3".into(),
+                            ok: true,
+                            preview: "SENSITIVE_TOOLS_PREVIEW_NEVER_SHOW".into(),
+                            agent: None,
+                        })
+                        .await;
+                    // Long final answer text deltas with no trailing ToolStarted must never enter plan_notes.
+                    let _ = events
+                        .send(Event::TextDelta {
+                            text: "FINAL_ANSWER_DELTA_SHOULD_NOT_BE_A_PLAN ".repeat(30),
+                        })
+                        .await;
+                    Ok(Reply::Turn {
+                        session,
+                        text: "Cleaned the cache and freed 1.2 GiB.".into(),
+                        stopped: StopReason::Done,
+                        refused_calls: 0,
+                        failed_calls: 0,
+                    })
+                }
+                "approval-mid-turn" => {
+                    let _ = events
+                        .send(Event::TextDelta {
+                            text: "I will check the directory, remove the old archive, and verify.".into(),
+                        })
+                        .await;
+                    let _ = events
+                        .send(Event::ToolStarted {
+                            call_id: "c1".into(),
+                            tool: "shell".into(),
+                            summary: "ls -la /tmp/archive".into(),
+                            agent: None,
+                        })
+                        .await;
+                    let _ = events
+                        .send(Event::ToolFinished {
+                            call_id: "c1".into(),
+                            ok: true,
+                            preview: "archive.tar".into(),
+                            agent: None,
+                        })
+                        .await;
+                    let _ = events
+                        .send(Event::ToolStarted {
+                            call_id: "c2".into(),
+                            tool: "shell".into(),
+                            summary: "rm /tmp/archive/old.tar".into(),
+                            agent: None,
+                        })
+                        .await;
+                    let _ = events
+                        .send(Event::ApprovalRequested {
+                            approval: Approval {
+                                id: "ap-1".into(),
+                                session: session.clone(),
+                                tool: "shell".into(),
+                                summary: "rm /tmp/archive/old.tar".into(),
+                                reason: "deletes a file".into(),
+                                always_ask: false,
+                                once_only: true,
+                                site: None,
+                                channel: None,
+                            },
+                        })
+                        .await;
+                    self.answered.notified().await;
+                    let _ = events
+                        .send(Event::ApprovalResolved {
+                            approval_id: "ap-1".into(),
+                            decision: Decision::Allow,
+                        })
+                        .await;
+                    let _ = events
+                        .send(Event::ToolFinished {
+                            call_id: "c2".into(),
+                            ok: true,
+                            preview: "removed".into(),
+                            agent: None,
+                        })
+                        .await;
+                    let _ = events
+                        .send(Event::ToolStarted {
+                            call_id: "c3".into(),
+                            tool: "shell".into(),
+                            summary: "ls /tmp/archive".into(),
+                            agent: None,
+                        })
+                        .await;
+                    let _ = events
+                        .send(Event::ToolFinished {
+                            call_id: "c3".into(),
+                            ok: true,
+                            preview: "clean".into(),
+                            agent: None,
+                        })
+                        .await;
+                    Ok(Reply::Turn {
+                        session,
+                        text: "Removed old.tar and verified the directory.".into(),
+                        stopped: StopReason::Done,
+                        refused_calls: 0,
+                        failed_calls: 0,
+                    })
+                }
+                "fast-single" => {
+                    let _ = events
+                        .send(Event::ToolStarted {
+                            call_id: "c1".into(),
+                            tool: "shell".into(),
+                            summary: "date".into(),
+                            agent: None,
+                        })
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = events
+                        .send(Event::ToolFinished {
+                            call_id: "c1".into(),
+                            ok: true,
+                            preview: "today".into(),
+                            agent: None,
+                        })
+                        .await;
+                    Ok(Reply::Turn {
+                        session,
+                        text: "It is Friday.".into(),
+                        stopped: StopReason::Done,
+                        refused_calls: 0,
+                        failed_calls: 0,
+                    })
+                }
+                "slow-single" => {
+                    let _ = events
+                        .send(Event::ToolStarted {
+                            call_id: "c1".into(),
+                            tool: "shell".into(),
+                            summary: "du -sh /var".into(),
+                            agent: None,
+                        })
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let _ = events
+                        .send(Event::ToolFinished {
+                            call_id: "c1".into(),
+                            ok: true,
+                            preview: "4.0G".into(),
+                            agent: None,
+                        })
+                        .await;
+                    Ok(Reply::Turn {
+                        session,
+                        text: "/var uses 4.0 GiB.".into(),
+                        stopped: StopReason::Done,
+                        refused_calls: 0,
+                        failed_calls: 0,
+                    })
+                }
+                "slow-cancel" => {
+                    let _ = events
+                        .send(Event::TextDelta { text: "Checking network.".into() })
+                        .await;
+                    let _ = events
+                        .send(Event::ToolStarted {
+                            call_id: "c1".into(),
+                            tool: "shell".into(),
+                            summary: "ping -c 10 example.org".into(),
+                            agent: None,
+                        })
+                        .await;
+                    cancel.cancelled().await;
+                    Ok(Reply::Turn {
+                        session,
+                        text: String::new(),
+                        stopped: StopReason::Cancelled,
+                        refused_calls: 0,
+                        failed_calls: 0,
+                    })
+                }
+                "fail-after-plan" => {
+                    let _ = events
+                        .send(Event::TextDelta { text: "Running migration.".into() })
+                        .await;
+                    let _ = events
+                        .send(Event::ToolStarted {
+                            call_id: "c1".into(),
+                            tool: "shell".into(),
+                            summary: "sqlx migrate run".into(),
+                            agent: None,
+                        })
+                        .await;
+                    Err("endpoint unreachable".into())
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        fn answer(&self, _approval_id: &str, _decision: Decision) -> bool {
+            self.answered.notify_one();
+            true
+        }
+    }
+
+    async fn wait_for_final_message(ch: &MockProgressChannel, expected: &str) {
+        for _ in 0..100 {
+            if ch
+                .snapshot()
+                .iter()
+                .any(|e| matches!(e, OutEvent::Message(m) if m == expected))
+            {
+                return;
+            }
+            ch.notify.notified().await;
+        }
+        panic!("timed out waiting for `{expected}`, got: {:?}", ch.snapshot());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_tool_turn_sends_zero_progress_cards_and_multi_step_turn_edits_and_finalizes_in_place() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ch = Arc::new(MockProgressChannel::new(rx));
+        let host = Arc::new(ScriptedHost { answered: tokio::sync::Notify::new() });
+        let dir = tempfile::tempdir().unwrap();
+        let stop = CancellationToken::new();
+        let runner = Runner {
+            name: "tg".into(),
+            channel: ch.clone(),
+            host,
+            mode: ApprovalMode::Ask,
+            read_only: false,
+            previews: false,
+            session_file: dir.path().join("s"),
+            new_session_after: Duration::from_secs(3600),
+            live: Arc::new(Mutex::new(Live::default())),
+            max_backoff: Duration::from_millis(20),
+            on_mode: None,
+        };
+        tokio::spawn(runner.run(stop.clone()));
+
+        // 1. 0-tool quick answer sends ZERO progress cards.
+        tx.send(Inbound::text("quick")).unwrap();
+        wait_for_final_message(&ch, "Hello! Quick answer.").await;
+        assert_eq!(ch.snapshot(), vec![OutEvent::Message("Hello! Quick answer.".into())]);
+        ch.events.lock().unwrap().clear();
+
+        // 2. Multi-step turn with pre-tool plan + 3 tools:
+        //    creates 1 card (`is_edit: false`), edits it in place (`is_edit: true`, same `card_id: 1`),
+        //    never leaks secrets or `ToolFinished.preview` or final-answer deltas, and finalizes to
+        //    `✓ Done · 3 steps` BEFORE the final answer message!
+        tx.send(Inbound::text("three-steps")).unwrap();
+        wait_for_final_message(&ch, "Cleaned the cache and freed 1.2 GiB.").await;
+        let log = ch.snapshot();
+        assert!(log.len() >= 4, "{log:?}");
+
+        // First event creates card 1 with Plan + running step 1.
+        match &log[0] {
+            OutEvent::Progress { card_id: 1, is_edit: false, sealed: false, text } => {
+                assert!(text.starts_with("Working on it · step 1"), "{text}");
+                assert!(text.contains("Plan: I will load the skill, inspect disk usage, and clean the cache."), "{text}");
+                assert!(text.contains("⋯ Load skill disk-cleanup"), "{text}");
+            }
+            other => panic!("expected initial progress creation, got {other:?}"),
+        }
+
+        // Mid-turn in-place edit on card 1 shows completed step 1 (`✓`) and redacted running step 2 (`⋯`).
+        assert!(
+            log.iter().any(|e| matches!(
+                e,
+                OutEvent::Progress { card_id: 1, is_edit: true, sealed: false, text }
+                    if text.contains("✓ Load skill disk-cleanup")
+                        && text.contains("⋯ Run: curl -H 'Authorization: Bearer <redacted>' https://api.io/s?<redacted>")
+            )),
+            "expected mid-turn in-place edit on card 1, got: {log:?}"
+        );
+
+        // Second-to-last event seals card 1 to `✓ Done · 3 steps`, immediately before the final answer.
+        match &log[log.len() - 2] {
+            OutEvent::Progress { card_id: 1, is_edit: true, sealed: true, text } => {
+                assert!(text.starts_with("✓ Done · 3 steps ("), "{text}");
+                assert!(text.contains("✓ Load skill disk-cleanup"), "{text}");
+                assert!(text.contains("✓ Search tools: notify desktop"), "{text}");
+            }
+            other => panic!("expected sealed final progress card before answer, got {other:?}"),
+        }
+        assert_eq!(log.last(), Some(&OutEvent::Message("Cleaned the cache and freed 1.2 GiB.".into())));
+
+        // Verify ToolFinished.preview, unredacted secrets, and final-answer deltas NEVER appeared anywhere.
+        for ev in &log {
+            if let OutEvent::Progress { text, .. } = ev {
+                assert!(!text.contains("NEVER_SHOW"), "ToolFinished.preview leaked into progress: {text}");
+                assert!(!text.contains("sk_live_SECRET99"), "secret leaked into progress: {text}");
+                assert!(!text.contains("api_key=leak"), "query string leaked into progress: {text}");
+                assert!(!text.contains("FINAL_ANSWER_DELTA"), "final answer delta entered plan_notes: {text}");
+            }
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn approval_seals_progress_card_above_prompt_and_opens_fresh_card_below_approval() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ch = Arc::new(MockProgressChannel::new(rx));
+        let host = Arc::new(ScriptedHost { answered: tokio::sync::Notify::new() });
+        let dir = tempfile::tempdir().unwrap();
+        let stop = CancellationToken::new();
+        let runner = Runner {
+            name: "tg".into(),
+            channel: ch.clone(),
+            host,
+            mode: ApprovalMode::Ask,
+            read_only: false,
+            previews: false,
+            session_file: dir.path().join("s"),
+            new_session_after: Duration::from_secs(3600),
+            live: Arc::new(Mutex::new(Live::default())),
+            max_backoff: Duration::from_millis(20),
+            on_mode: None,
+        };
+        tokio::spawn(runner.run(stop.clone()));
+
+        tx.send(Inbound::text("approval-mid-turn")).unwrap();
+        for _ in 0..50 {
+            if ch.snapshot().iter().any(|e| matches!(e, OutEvent::Approval(_))) {
+                break;
+            }
+            ch.notify.notified().await;
+        }
+        let before_answer = ch.snapshot();
+        let approval_idx = before_answer
+            .iter()
+            .position(|e| matches!(e, OutEvent::Approval(_)))
+            .expect("approval prompt sent");
+        // Immediately above `Allow this?`, card 1 was sealed with `Waiting for approval · step 2`.
+        match &before_answer[approval_idx - 1] {
+            OutEvent::Progress { card_id: 1, is_edit: true, sealed: true, text } => {
+                assert!(text.starts_with("Waiting for approval · step 2 ("), "{text}");
+                assert!(text.contains("✓ Run: ls -la /tmp/archive"), "{text}");
+                assert!(text.contains("⋯ Run: rm /tmp/archive/old.tar"), "{text}");
+            }
+            other => panic!("expected sealed card 1 above approval prompt, got {other:?}"),
+        }
+
+        // User approves; post-approval tool call opens a brand-new card (`card_id: 2`, `is_edit: false`)
+        // below the approval prompt and seals it before the final answer!
+        tx.send(Inbound::text("yes")).unwrap();
+        wait_for_final_message(&ch, "Removed old.tar and verified the directory.").await;
+        let full = ch.snapshot();
+        let post_approval = &full[approval_idx + 1..];
+        assert!(
+            post_approval.iter().any(|e| matches!(
+                e,
+                OutEvent::Progress { card_id: 2, is_edit: false, sealed: false, .. }
+            )),
+            "expected fresh post-approval card 2 below approval prompt, got: {post_approval:?}"
+        );
+        match &post_approval[post_approval.len() - 2] {
+            OutEvent::Progress { card_id: 2, is_edit: true, sealed: true, text } => {
+                assert!(text.starts_with("✓ Done · 3 steps ("), "{text}");
+                assert!(text.contains("✓ Run: rm /tmp/archive/old.tar"), "{text}");
+                assert!(text.contains("✓ Run: ls /tmp/archive"), "{text}");
+            }
+            other => panic!("expected card 2 to finalize before answer, got {other:?}"),
+        }
+        assert_eq!(
+            post_approval.last(),
+            Some(&OutEvent::Message("Removed old.tar and verified the directory.".into()))
+        );
+        stop.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_delay_skips_fast_single_tool_and_finalizes_stopped_or_failed_turns() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ch = Arc::new(MockProgressChannel::new(rx));
+        let host = Arc::new(ScriptedHost { answered: tokio::sync::Notify::new() });
+        let dir = tempfile::tempdir().unwrap();
+        let stop = CancellationToken::new();
+        let runner = Runner {
+            name: "tg".into(),
+            channel: ch.clone(),
+            host,
+            mode: ApprovalMode::Ask,
+            read_only: false,
+            previews: false,
+            session_file: dir.path().join("s"),
+            new_session_after: Duration::from_secs(3600),
+            live: Arc::new(Mutex::new(Live::default())),
+            max_backoff: Duration::from_millis(20),
+            on_mode: None,
+        };
+        tokio::spawn(runner.run(stop.clone()));
+
+        // 1. Ultra-fast (<0.8s) single-tool turn with no plan note sends ZERO progress cards.
+        tx.send(Inbound::text("fast-single")).unwrap();
+        wait_for_final_message(&ch, "It is Friday.").await;
+        assert_eq!(ch.snapshot(), vec![OutEvent::Message("It is Friday.".into())]);
+        ch.events.lock().unwrap().clear();
+
+        // 2. Multi-second (>=0.8s) single-tool turn posts live card at 0.8s and finalizes to `✓ Done · 1 step`.
+        tx.send(Inbound::text("slow-single")).unwrap();
+        wait_for_final_message(&ch, "/var uses 4.0 GiB.").await;
+        let slow_log = ch.snapshot();
+        assert!(
+            slow_log.iter().any(|e| matches!(
+                e,
+                OutEvent::Progress { is_edit: false, sealed: false, text, .. }
+                    if text.starts_with("Working on it · step 1 (") && text.contains("⋯ Run: du -sh /var")
+            )),
+            "{slow_log:?}"
+        );
+        assert!(
+            slow_log.iter().any(|e| matches!(
+                e,
+                OutEvent::Progress { is_edit: true, sealed: true, text, .. }
+                    if text.starts_with("✓ Done · 1 step (") && text.contains("✓ Run: du -sh /var")
+            )),
+            "{slow_log:?}"
+        );
+        ch.events.lock().unwrap().clear();
+
+        // 3. Cancelled turn finalizes open card to `⏹ Stopped · step 1`.
+        tx.send(Inbound::text("slow-cancel")).unwrap();
+        for _ in 0..50 {
+            if ch.snapshot().iter().any(|e| matches!(e, OutEvent::Progress { .. })) {
+                break;
+            }
+            ch.notify.notified().await;
+        }
+        tx.send(Inbound::text("stop")).unwrap();
+        wait_for_final_message(&ch, "Stopped.").await;
+        let cancel_log = ch.snapshot();
+        assert!(
+            cancel_log.iter().any(|e| matches!(
+                e,
+                OutEvent::Progress { is_edit: true, sealed: true, text, .. }
+                    if text.starts_with("⏹ Stopped · step 1 (")
+            )),
+            "{cancel_log:?}"
+        );
+        ch.events.lock().unwrap().clear();
+
+        // 4. Failed turn finalizes open card to `✗ Failed at step 1` and marks running step `✗`.
+        tx.send(Inbound::text("fail-after-plan")).unwrap();
+        wait_for_final_message(&ch, "That did not work: endpoint unreachable").await;
+        let fail_log = ch.snapshot();
+        assert!(
+            fail_log.iter().any(|e| matches!(
+                e,
+                OutEvent::Progress { is_edit: true, sealed: true, text, .. }
+                    if text.starts_with("✗ Failed at step 1 (") && text.contains("✗ Run: sqlx migrate run")
+            )),
+            "{fail_log:?}"
+        );
+        stop.cancel();
     }
 }

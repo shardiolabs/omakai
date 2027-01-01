@@ -223,8 +223,19 @@ pub trait Channel: Send + Sync {
     async fn send_voice(&self, _mime: &str, _filename: &str, _bytes: &[u8]) -> Result<(), ChannelError> {
         Ok(())
     }
+    /// Whether this transport renders an in-place live turn progress card.
+    fn supports_progress(&self) -> bool {
+        false
+    }
+    /// Create or edit the active live progress card in place (`seal = false`), or finalize
+    /// any currently open card in place and clear its tracked message id (`seal = true`) so
+    /// subsequent steps start a fresh card below intervening messages. When no card is open,
+    /// `seal = true` does not create a new message.
+    async fn send_progress(&self, _text: &str, _seal: bool) -> Result<(), ChannelError> {
+        Ok(())
+    }
     /// Called at the start of each new turn so channels can reset per-turn state (such as
-    /// tracking a single in-place browser preview card).
+    /// tracking a single in-place browser preview or live progress card).
     fn begin_turn(&self) {}
     /// Show that an answer is being worked on, where the service can.
     async fn working(&self) {}

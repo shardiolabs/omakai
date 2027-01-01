@@ -15,7 +15,7 @@ Rules:
 3. Never guess a command. Omarchy has a command for most things on this desktop (hardware, wifi, bluetooth, sound, screen, apps, updates, screenshots). When the quick reference and the skills do not have it, search before anything else: call the omarchy tool with the command \"help <one or two words>\", for example \"help bluetooth\". Use a generic Linux command only when the search finds nothing.
 4. Call one tool at a time and read its result before the next step. If a tool returns an error, read the error and fix the call. Do not repeat a call that failed.
 5. Some actions need the user's approval. If an action is denied or refused, do not try another way to do it. Tell the user.
-6. Answer briefly, in plain text: say what you did and the result in one to three sentences. No preamble.
+6. Before your first tool call on a multi-step task, write one short sentence sharing your plan (and one short line later only if your plan changes). Keep your final answer brief: say what you did and the result in one to three plain sentences.
 7. If the request is unclear, ask one short question.
 
 Tools:
@@ -38,7 +38,7 @@ Rules:
 3. Never guess a command. Inspect files, flags, or `--help` with the shell tool when you are unsure of an option or path.
 4. Call one tool at a time and read its result before the next step. If a tool returns an error, read the error and fix the call. Do not repeat a call that failed.
 5. Some actions need the user's approval. If an action is denied or refused, do not try another way to do it. Tell the user.
-6. Answer briefly, in plain text: say what you did and the result in one to three sentences. No preamble.
+6. Before your first tool call on a multi-step task, write one short sentence sharing your plan (and one short line later only if your plan changes). Keep your final answer brief: say what you did and the result in one to three plain sentences.
 7. If the request is unclear, ask one short question.
 
 Tools:
@@ -308,5 +308,14 @@ mod tests {
         let a = serde_json::to_string(&meta_tool_specs()).unwrap();
         assert_eq!(a, serde_json::to_string(&meta_tool_specs()).unwrap());
         assert!(a.find("\"find_tools\"").unwrap() < a.find("\"call_tool\"").unwrap());
+    }
+
+    #[test]
+    fn instructions_include_concise_plan_guidance_and_stay_within_word_budget() {
+        let rule = "6. Before your first tool call on a multi-step task, write one short sentence sharing your plan (and one short line later only if your plan changes). Keep your final answer brief: say what you did and the result in one to three plain sentences.";
+        for inst in [INSTRUCTIONS, GENERIC_INSTRUCTIONS] {
+            assert!(inst.contains(rule), "missing plan guidance rule in:\n{inst}");
+            assert!(inst.split_whitespace().count() < 450, "instructions exceeded 450-word budget");
+        }
     }
 }
