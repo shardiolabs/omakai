@@ -4,6 +4,7 @@
 //! The daemon needs two things: [`OpenAiClient`] and [`manager`]. The modules are public
 //! for tools and tests that want the parts (recipes, the Keystone driver).
 
+pub mod auto_models;
 pub mod browse;
 mod keystone_recipes;
 pub mod keystone;
@@ -26,5 +27,6 @@ pub use client::{
 pub use decision::KeystoneDecisionJudge;
 pub use browse::add_recipes;
 pub use manager::{built_in_default, manager, manager_with, preferred_recipe, recommended};
+pub use omakai_core::is_auto_model;
 pub use recipe::{Dirs, Hardware, Recipe};
 pub use tts::TtsClient;

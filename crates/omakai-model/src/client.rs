@@ -6,13 +6,18 @@
 //! So the body is built from structs with a fixed field order and nothing optional that
 //! could come and go between turns.
 
+use crate::auto_models::{
+    AUTO_CANDIDATE_COOLDOWN, AutoCandidate, AutoModelsSnapshot, AutoPool, FetchModelsCtx,
+    MAX_AUTO_CANDIDATE_ATTEMPTS, MODELS_FETCH_TIMEOUT, WARM_FAILURE_COOLDOWN,
+    WARM_MODELS_FETCH_TIMEOUT, parse_max_context_from_error, rank_candidates,
+};
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use futures::StreamExt;
-use omakai_core::{ChatOutcome, ChatRequest, Message, ModelClient, ModelEvent, Role, ToolCall, Usage};
+use omakai_core::{ChatOutcome, ChatRequest, Message, ModelClient, ModelEvent, Role, ToolCall, Usage, is_auto_model};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -64,12 +69,16 @@ impl RetryPolicy {
 
 pub struct OpenAiClient {
     url: String,
+    models_url: String,
     api_key: Option<String>,
     model: String,
+    prefer_models: Vec<String>,
+    default_context_tokens: u32,
+    auto_pool: Option<AutoPool>,
     http: Result<reqwest::Client, String>,
-    /// The thinking level this model takes in place of the one asked for, once it has
-    /// refused that one: `(asked, used)`.
-    effort: std::sync::Mutex<Option<(String, String)>>,
+    /// Thinking level adaptations keyed by `(model_id, asked_effort) -> used_effort` so
+    /// adaptation on one model never bleeds into another candidate in `model = "auto"` pools.
+    effort: std::sync::Mutex<BTreeMap<(String, String), String>>,
     retry: RetryPolicy,
     /// Optional deadline covering connection, headers, and SSE wait up to the first
     /// valid `choices` delta. Inactive (`None`) on standalone endpoints so slow local
@@ -109,34 +118,60 @@ const DEFAULT_PRIME_FIRST_TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Clone, Copy)]
 struct AttemptOptions {
     allow_retries: bool,
+    retry_override: Option<RetryPolicy>,
     max_first_token_timeout: Option<Duration>,
 }
 
 impl AttemptOptions {
     const DEFAULT: Self = Self {
         allow_retries: true,
+        retry_override: None,
         max_first_token_timeout: None,
     };
 }
 
 impl OpenAiClient {
-    /// `base_url` ends in `/v1` (a trailing slash is fine); `model` is sent as `model`.
+    /// `base_url` ends in `/v1` (a trailing slash is fine); `model` is sent as `model`
+    /// (or `"auto"` for dynamic `/models` discovery).
     pub fn new(base_url: &str, api_key: Option<String>, model: &str) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| e.to_string());
+        let base = base_url.trim_end_matches('/');
         Self {
-            url: format!("{}/chat/completions", base_url.trim_end_matches('/')),
+            url: format!("{base}/chat/completions"),
+            models_url: format!("{base}/models"),
             api_key: api_key.filter(|k| !k.is_empty()),
             model: model.to_string(),
+            prefer_models: Vec::new(),
+            default_context_tokens: crate::provider::FALLBACK_CONTEXT,
+            auto_pool: is_auto_model(model).then(AutoPool::new),
             http,
-            effort: std::sync::Mutex::new(None),
+            effort: std::sync::Mutex::new(BTreeMap::new()),
             retry: RetryPolicy::default(),
             first_token_timeout: None,
             retry_stop: CancellationToken::new(),
         }
+    }
+
+    /// True when this client resolves models dynamically from `GET {base_url}/models`.
+    pub fn is_auto(&self) -> bool {
+        self.auto_pool.is_some()
+    }
+
+    /// Preferred concrete model IDs consulted in order when `model = "auto"`.
+    pub fn with_prefer_models(mut self, prefer_models: Vec<String>) -> Self {
+        self.prefer_models = prefer_models;
+        self
+    }
+
+    /// Fallback context window assumed for `model = "auto"` candidates when `/models`
+    /// does not report one.
+    pub fn with_default_context_tokens(mut self, context_tokens: u32) -> Self {
+        self.default_context_tokens = context_tokens;
+        self
     }
 
     /// Override the pre-stream retry policy (for example shorter delays in tests).
@@ -163,8 +198,12 @@ impl OpenAiClient {
     /// The exact JSON sent for `request`. Same request, same bytes; appending messages
     /// keeps the earlier bytes as a prefix.
     pub fn request_body(&self, request: &ChatRequest) -> String {
+        self.request_body_for_model(&self.model, request)
+    }
+
+    fn request_body_for_model(&self, model_id: &str, request: &ChatRequest) -> String {
         let body = Body {
-            model: &self.model,
+            model: model_id,
             messages: request.messages.iter().map(WireMessage::from).collect(),
             tools: request
                 .tools
@@ -181,13 +220,14 @@ impl OpenAiClient {
         serde_json::to_string(&body).unwrap_or_default()
     }
 
-    /// Swap in the level this model was found to take, when the one asked for was refused before.
-    fn adapt(&self, request: &mut ChatRequest) {
-        let known = self.effort.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        if let (Some((asked, used)), Some(effort)) = (known, request.reasoning_effort.as_mut())
-            && *effort == asked
-        {
-            *effort = used;
+    /// Swap in the level `model_id` was found to take, when the one asked for was refused before.
+    fn adapt_for_model(&self, model_id: &str, request: &mut ChatRequest) {
+        let Some(effort) = request.reasoning_effort.as_mut() else {
+            return;
+        };
+        let map = self.effort.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(used) = map.get(&(model_id.to_string(), effort.clone())) {
+            *effort = used.clone();
         }
     }
 
@@ -208,18 +248,20 @@ impl OpenAiClient {
     }
 
     /// Send `body` and wait for a 2xx response, retrying transient HTTP statuses and
-    /// pre-response transport drops within `self.retry`. Once a 2xx response is returned,
+    /// pre-response transport drops within `retry_policy`. Once a 2xx response is returned,
     /// streaming begins and no further retries happen.
+    #[allow(clippy::too_many_arguments)]
     async fn send_with_retry(
         &self,
+        model_id: &str,
         http: &reqwest::Client,
         body: &str,
         media: (bool, bool),
-        timing: (Instant, Option<(Duration, Instant)>, bool),
+        timing: (Instant, Option<(Duration, Instant)>, bool, RetryPolicy),
         cancel: &CancellationToken,
     ) -> std::result::Result<reqwest::Response, AttemptFailure> {
         let (has_images, has_audio) = media;
-        let (started, pre_token, allow_retries) = timing;
+        let (started, pre_token, allow_retries, retry_policy) = timing;
         let mut attempt = 0usize;
         loop {
             if cancel.is_cancelled() || self.retry_stop.is_cancelled() {
@@ -322,7 +364,7 @@ impl OpenAiClient {
             if !allow_retries || !retryable {
                 return Err(failure);
             }
-            let Some(delay) = self.retry.next_delay(attempt, started.elapsed(), retry_after) else {
+            let Some(delay) = retry_policy.next_delay(attempt, started.elapsed(), retry_after) else {
                 return Err(failure);
             };
             if let Some((_, deadline)) = pre_token
@@ -332,9 +374,9 @@ impl OpenAiClient {
             }
             attempt += 1;
             tracing::warn!(
-                model = %self.model,
+                model = %model_id,
                 attempt,
-                max_retries = self.retry.max_retries,
+                max_retries = retry_policy.max_retries,
                 delay_ms = delay.as_millis() as u64,
                 reason = %reason,
                 "transient model endpoint error before stream start; retrying"
@@ -362,6 +404,7 @@ impl OpenAiClient {
 
     async fn run_classified(
         &self,
+        model_id: &str,
         request: &ChatRequest,
         events: mpsc::Sender<ModelEvent>,
         opts: AttemptOptions,
@@ -379,17 +422,19 @@ impl OpenAiClient {
             (None, None) => None,
         };
         let pre_token = effective_timeout.map(|d| (d, started + d));
+        let retry_policy = opts.retry_override.unwrap_or(self.retry);
         // Serialize once so every pre-stream retry transmits byte-identical JSON, preserving
         // the server's prompt cache.
-        let body = self.request_body(request);
+        let body = self.request_body_for_model(model_id, request);
         let has_images = request.messages.iter().any(|m| !m.images.is_empty());
         let has_audio = request.messages.iter().any(|m| !m.audio.is_empty());
         let response = self
             .send_with_retry(
+                model_id,
                 http,
                 &body,
                 (has_images, has_audio),
-                (started, pre_token, opts.allow_retries),
+                (started, pre_token, opts.allow_retries, retry_policy),
                 cancel,
             )
             .await?;
@@ -480,6 +525,24 @@ impl OpenAiClient {
 
     async fn attempt_chat_opts(
         &self,
+        request: ChatRequest,
+        events: mpsc::Sender<ModelEvent>,
+        cancel: &CancellationToken,
+        opts: AttemptOptions,
+    ) -> std::result::Result<ChatOutcome, AttemptFailure> {
+        if cancel.is_cancelled() || self.retry_stop.is_cancelled() {
+            return Err(AttemptFailure::Cancelled(anyhow!("the model call was cancelled")));
+        }
+        if self.auto_pool.is_some() {
+            self.attempt_auto_chat(request, events, cancel, opts).await
+        } else {
+            self.attempt_single_model_chat(&self.model, request, events, cancel, opts).await
+        }
+    }
+
+    async fn attempt_single_model_chat(
+        &self,
+        model_id: &str,
         mut request: ChatRequest,
         events: mpsc::Sender<ModelEvent>,
         cancel: &CancellationToken,
@@ -488,10 +551,10 @@ impl OpenAiClient {
         if cancel.is_cancelled() || self.retry_stop.is_cancelled() {
             return Err(AttemptFailure::Cancelled(anyhow!("the model call was cancelled")));
         }
-        self.adapt(&mut request);
+        self.adapt_for_model(model_id, &mut request);
         let attempt = async {
             let first = self
-                .run_classified(&request, events.clone(), opts, cancel)
+                .run_classified(model_id, &request, events.clone(), opts, cancel)
                 .await;
             // A model whose chat template does not know the thinking level refuses the call
             // before writing anything, and says which levels it takes: use the nearest one,
@@ -508,13 +571,16 @@ impl OpenAiClient {
             let Some(level) = nearest_effort(&format!("{:#}", failure.error()), &asked) else {
                 return first;
             };
-            tracing::info!(model = %self.model, asked = %asked, using = %level, "the model does not take this thinking level; using the nearest it supports");
-            *self.effort.lock().unwrap_or_else(|p| p.into_inner()) = Some((asked, level.clone()));
+            tracing::info!(model = %model_id, asked = %asked, using = %level, "the model does not take this thinking level; using the nearest it supports");
+            self.effort
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert((model_id.to_string(), asked), level.clone());
             if !opts.allow_retries {
                 return first;
             }
             request.reasoning_effort = Some(level);
-            self.run_classified(&request, events, opts, cancel)
+            self.run_classified(model_id, &request, events, opts, cancel)
                 .await
         };
         tokio::select! {
@@ -525,12 +591,368 @@ impl OpenAiClient {
             out = attempt => out,
         }
     }
+
+    async fn attempt_auto_chat(
+        &self,
+        request: ChatRequest,
+        events: mpsc::Sender<ModelEvent>,
+        cancel: &CancellationToken,
+        opts: AttemptOptions,
+    ) -> std::result::Result<ChatOutcome, AttemptFailure> {
+        let pool = self.auto_pool.as_ref().expect("auto_pool exists when auto");
+        let http = self
+            .http
+            .as_ref()
+            .map_err(|e| AttemptFailure::PermanentRequest(anyhow!("cannot set up the HTTP client: {e}")))?;
+
+        let call_started = Instant::now();
+        let effective_call_timeout = match (self.first_token_timeout, opts.max_first_token_timeout) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let call_deadline = effective_call_timeout.map(|d| (d, call_started + d));
+
+        let fetch_ctx = FetchModelsCtx {
+            http,
+            models_url: &self.models_url,
+            api_key: self.api_key.as_deref(),
+            prefer_models: &self.prefer_models,
+            default_context_tokens: self.default_context_tokens,
+            max_timeout: MODELS_FETCH_TIMEOUT,
+            call_deadline,
+            cancel,
+            retry_stop: &self.retry_stop,
+        };
+
+        let (mut snap, mut fetched_in_call) = pool.ensure_snapshot(false, &fetch_ctx).await?;
+        let mut refreshed_in_call = false;
+
+        let estimated_tokens = estimate_request_tokens(&request);
+        let has_images = request.messages.iter().any(|m| !m.images.is_empty());
+        let session_key = request.session_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let continuing_turn = request.messages.last().is_some_and(|m| m.role == Role::Tool);
+        let sticky_model = {
+            let mut st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.prune_expired_cooldowns(Instant::now());
+            st.sticky_for(session_key, continuing_turn)
+        };
+
+        let max_attempts = if request.prime_only {
+            1
+        } else {
+            MAX_AUTO_CANDIDATE_ATTEMPTS
+        };
+        let fast_candidate_retry = RetryPolicy {
+            max_retries: 1,
+            initial_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(1),
+            total_budget: Duration::from_secs(2),
+        };
+
+        let mut tried: HashSet<String> = HashSet::new();
+        let mut min_context_exclusive: Option<u32> = None;
+        let mut last_failover_error: Option<anyhow::Error> = None;
+        let mut last_permanent_overflow: Option<(AutoCandidate, anyhow::Error)> = None;
+
+        let pick_candidate = |snap: &AutoModelsSnapshot,
+                              tried: &HashSet<String>,
+                              allow_cooling: bool,
+                              min_ctx: Option<u32>|
+         -> Option<(AutoCandidate, bool)> {
+            let now = Instant::now();
+            let cooldowns = pool.state.lock().unwrap_or_else(|p| p.into_inner()).cooldowns.clone();
+            let ranked = rank_candidates(
+                &snap.candidates,
+                &self.prefer_models,
+                sticky_model.as_deref(),
+                &cooldowns,
+                now,
+                estimated_tokens,
+                self.default_context_tokens,
+                has_images,
+            );
+            let mut eligible = ranked.into_iter().filter(|c| {
+                !tried.contains(&c.id)
+                    && min_ctx.is_none_or(|floor| {
+                        c.effective_context_tokens(has_images, self.default_context_tokens) > floor
+                    })
+            });
+            let first = eligible.next()?;
+            let first_healthy = cooldowns.get(&first.id).is_none_or(|&until| now >= until);
+            if !first_healthy && !allow_cooling {
+                return None;
+            }
+            let has_other_healthy =
+                eligible.any(|c| cooldowns.get(&c.id).is_none_or(|&until| now >= until));
+            Some((first, has_other_healthy))
+        };
+
+        for attempt_idx in 0..max_attempts {
+            if cancel.is_cancelled() || self.retry_stop.is_cancelled() {
+                return Err(AttemptFailure::Cancelled(anyhow!("the model call was cancelled")));
+            }
+            if let Some((total_timeout, deadline)) = call_deadline
+                && Instant::now() >= deadline
+            {
+                return Err(self.timeout_failure(total_timeout, cancel));
+            }
+
+            let mut picked = pick_candidate(
+                &snap,
+                &tried,
+                fetched_in_call || refreshed_in_call,
+                min_context_exclusive,
+            );
+            if picked.is_none() && !refreshed_in_call && (!fetched_in_call || attempt_idx > 0) {
+                let (fresh_snap, _) = pool.ensure_snapshot(true, &fetch_ctx).await?;
+                snap = fresh_snap;
+                refreshed_in_call = true;
+                fetched_in_call = true;
+                picked = pick_candidate(&snap, &tried, true, min_context_exclusive);
+            }
+
+            let Some((mut cand, has_other_healthy)) = picked else {
+                break;
+            };
+            tried.insert(cand.id.clone());
+
+            let is_non_final = has_other_healthy && (attempt_idx + 1 < max_attempts);
+            let retry_override = if opts.allow_retries && is_non_final {
+                Some(fast_candidate_retry)
+            } else {
+                opts.retry_override
+            };
+            let max_first_token_timeout = match call_deadline {
+                Some((total_timeout, deadline)) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(self.timeout_failure(total_timeout, cancel));
+                    }
+                    if is_non_final {
+                        Some((remaining / 2).max(Duration::from_secs(2)).min(remaining))
+                    } else {
+                        Some(remaining)
+                    }
+                }
+                None => opts.max_first_token_timeout,
+            };
+            let cand_opts = AttemptOptions {
+                allow_retries: opts.allow_retries,
+                retry_override,
+                max_first_token_timeout,
+            };
+
+            match self
+                .attempt_single_model_chat(&cand.id, request.clone(), events.clone(), cancel, cand_opts)
+                .await
+            {
+                Ok(outcome) => {
+                    let mut st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.record_success(session_key, &cand, has_images);
+                    return Ok(outcome);
+                }
+                Err(AttemptFailure::Cancelled(err)) => {
+                    return Err(AttemptFailure::Cancelled(err));
+                }
+                Err(AttemptFailure::CommittedStream(err)) => {
+                    return Err(AttemptFailure::CommittedStream(err));
+                }
+                Err(AttemptFailure::PermanentRequest(err)) => {
+                    let err_str = format!("{err:#}");
+                    let is_ctx_err = is_context_length_error(&err_str);
+                    if is_ctx_err && let Some(srv_ctx) = parse_max_context_from_error(&err_str) {
+                        cand.context_tokens =
+                            Some(cand.context_tokens.map_or(srv_ctx, |c| c.min(srv_ctx)));
+                        cand.image_context_tokens =
+                            Some(cand.image_context_tokens.map_or(srv_ctx, |c| c.min(srv_ctx)));
+                        let mut st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+                        st.note_context_ceiling(&cand.id, srv_ctx);
+                        if let Some(ref updated) = st.snapshot {
+                            snap = updated.clone();
+                        }
+                    }
+                    let cand_eff_ctx =
+                        cand.effective_context_tokens(has_images, self.default_context_tokens);
+                    if !request.prime_only && (attempt_idx + 1 < max_attempts) && is_ctx_err {
+                        let now = Instant::now();
+                        let has_larger_healthy = {
+                            let st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+                            snap.candidates.iter().any(|other| {
+                                !tried.contains(&other.id)
+                                    && st
+                                        .cooldowns
+                                        .get(&other.id)
+                                        .is_none_or(|&until| now >= until)
+                                    && other.effective_context_tokens(
+                                        has_images,
+                                        self.default_context_tokens,
+                                    ) > cand_eff_ctx
+                            })
+                        };
+                        if has_larger_healthy {
+                            tracing::warn!(
+                                model = %cand.id,
+                                candidate_context_tokens = cand_eff_ctx,
+                                "auto model candidate rejected request for context length; failing over to larger-context candidate"
+                            );
+                            min_context_exclusive = Some(cand_eff_ctx);
+                            last_permanent_overflow = Some((cand, err));
+                            continue;
+                        }
+                    }
+                    {
+                        let mut st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+                        st.record_resolved(session_key, &cand, has_images);
+                    }
+                    return Err(AttemptFailure::PermanentRequest(err));
+                }
+                Err(AttemptFailure::FailoverEligible { error, auth_rejected }) => {
+                    if auth_rejected {
+                        return Err(AttemptFailure::FailoverEligible {
+                            error,
+                            auth_rejected: true,
+                        });
+                    }
+                    if !request.prime_only {
+                        let now = Instant::now();
+                        let mut st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+                        st.cooldowns
+                            .insert(cand.id.clone(), now + AUTO_CANDIDATE_COOLDOWN);
+                    }
+                    tracing::warn!(
+                        model = %cand.id,
+                        reason = %format!("{error:#}"),
+                        "auto model candidate failed before first token; cooling down and trying next candidate"
+                    );
+                    last_failover_error = Some(error);
+                    if !refreshed_in_call && !request.prime_only && (attempt_idx + 1 < max_attempts) {
+                        match pool.ensure_snapshot(true, &fetch_ctx).await {
+                            Ok((fresh_snap, _)) => snap = fresh_snap,
+                            Err(AttemptFailure::Cancelled(c)) => {
+                                return Err(AttemptFailure::Cancelled(c));
+                            }
+                            Err(AttemptFailure::FailoverEligible {
+                                error: e,
+                                auth_rejected: true,
+                            }) => {
+                                return Err(AttemptFailure::FailoverEligible {
+                                    error: e,
+                                    auth_rejected: true,
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        refreshed_in_call = true;
+                        fetched_in_call = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = last_failover_error {
+            return Err(AttemptFailure::FailoverEligible {
+                error: err,
+                auth_rejected: false,
+            });
+        }
+        if let Some((cand, err)) = last_permanent_overflow {
+            let mut st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.record_resolved(session_key, &cand, has_images);
+            return Err(AttemptFailure::PermanentRequest(err));
+        }
+
+        Err(AttemptFailure::FailoverEligible {
+            error: anyhow!(
+                "no tool-capable chat model is currently available at {} ({} model(s) listed)",
+                self.models_url,
+                snap.raw_count
+            ),
+            auth_rejected: false,
+        })
+    }
+
+    /// Test-only hook to simulate TTL expiry on a cached `/models` snapshot without sleeping 60s.
+    #[doc(hidden)]
+    pub fn expire_auto_snapshot_for_test(&self, age: Duration) {
+        if let Some(pool) = &self.auto_pool {
+            let mut state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(snap) = &mut state.snapshot {
+                snap.fetched_at = Instant::now().checked_sub(age).unwrap_or(snap.fetched_at);
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl ModelClient for OpenAiClient {
     async fn chat(&self, request: ChatRequest, events: mpsc::Sender<ModelEvent>, cancel: CancellationToken) -> Result<ChatOutcome> {
         self.attempt_chat(request, events, &cancel).await.map_err(AttemptFailure::into_error)
+    }
+
+    async fn warm_auto(&self) {
+        let Some(pool) = &self.auto_pool else {
+            return;
+        };
+        {
+            let now = Instant::now();
+            let state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(snap) = &state.snapshot
+                && snap.fetched_at.elapsed() < crate::auto_models::AUTO_MODELS_TTL
+                && state.last_resolved.is_some()
+            {
+                return;
+            }
+            if state.warm_backoff_until.is_some_and(|until| now < until) {
+                return;
+            }
+        }
+        let Ok(http) = &self.http else {
+            return;
+        };
+        let cancel = CancellationToken::new();
+        let ctx = FetchModelsCtx {
+            http,
+            models_url: &self.models_url,
+            api_key: self.api_key.as_deref(),
+            prefer_models: &self.prefer_models,
+            default_context_tokens: self.default_context_tokens,
+            max_timeout: WARM_MODELS_FETCH_TIMEOUT,
+            call_deadline: None,
+            cancel: &cancel,
+            retry_stop: &self.retry_stop,
+        };
+        match pool.ensure_snapshot(false, &ctx).await {
+            Ok((snap, refreshed)) => {
+                let mut state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+                if refreshed {
+                    state.warm_backoff_until = None;
+                } else if snap.fetched_at.elapsed() >= crate::auto_models::AUTO_MODELS_TTL {
+                    state.warm_backoff_until = Some(Instant::now() + WARM_FAILURE_COOLDOWN);
+                }
+                state.sync_warm_resolved(
+                    &snap,
+                    &self.prefer_models,
+                    self.default_context_tokens,
+                    Instant::now(),
+                );
+            }
+            Err(_) => {
+                let mut state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.warm_backoff_until = Some(Instant::now() + WARM_FAILURE_COOLDOWN);
+            }
+        }
+    }
+
+    fn resolved_model(&self) -> Option<(String, Option<u32>)> {
+        self.auto_pool.as_ref().and_then(AutoPool::resolved_model)
+    }
+
+    fn resolved_model_for(&self, session_key: Option<&str>) -> Option<(String, Option<u32>)> {
+        self.auto_pool
+            .as_ref()
+            .and_then(|pool| pool.resolved_model_for(session_key))
     }
 }
 
@@ -875,7 +1297,7 @@ impl FallbackClient {
             .find(|(_, (leg, health))| {
                 health.cooled_until.is_some_and(|until| now < until)
                     && !health.probe_in_flight
-                    && (leg.context_tokens == 0 || leg.context_tokens >= estimated_tokens)
+                    && (leg.client.is_auto() || leg.context_tokens == 0 || leg.context_tokens >= estimated_tokens)
             })?;
         health.probe_in_flight = true;
         Some((idx, LegAttemptGuard { client: self, idx, is_probe: true, settled: false }))
@@ -895,6 +1317,47 @@ impl FallbackClient {
         } else {
             anyhow!("{err:#} (skipped unavailable fallback endpoints: {})", self.skipped_fallbacks.join(", "))
         }
+    }
+
+    fn serving_leg_index(&self) -> Option<usize> {
+        self.serving_leg_index_for(None)
+    }
+
+    fn serving_leg_index_for(&self, session_key: Option<&str>) -> Option<usize> {
+        if self.legs.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(key) = session_key.map(str::trim).filter(|s| !s.is_empty()) {
+            let sticky = state.sticky_for(Some(key));
+            if sticky < self.legs.len()
+                && state
+                    .legs
+                    .get(sticky)
+                    .is_some_and(|h| h.is_available(now) && !h.key_rejected)
+            {
+                return Some(sticky);
+            }
+        }
+        let preferred = state.last_served_leg.unwrap_or(0);
+        if preferred < self.legs.len()
+            && state
+                .legs
+                .get(preferred)
+                .is_some_and(|h| h.is_available(now) && !h.key_rejected)
+        {
+            return Some(preferred);
+        }
+        if let Some((idx, _)) = state
+            .legs
+            .iter()
+            .enumerate()
+            .find(|(_, h)| h.is_available(now) && !h.key_rejected)
+        {
+            return Some(idx);
+        }
+        Some(0)
     }
 }
 
@@ -933,6 +1396,24 @@ fn estimate_request_tokens(request: &ChatRequest) -> u32 {
 impl ModelClient for FallbackClient {
     fn has_fallbacks(&self) -> bool {
         self.legs.len() > 1
+    }
+
+    async fn warm_auto(&self) {
+        if let Some(idx) = self.serving_leg_index()
+            && let Some(leg) = self.legs.get(idx)
+        {
+            leg.client.warm_auto().await;
+        }
+    }
+
+    fn resolved_model(&self) -> Option<(String, Option<u32>)> {
+        let idx = self.serving_leg_index()?;
+        self.legs.get(idx)?.client.resolved_model()
+    }
+
+    fn resolved_model_for(&self, session_key: Option<&str>) -> Option<(String, Option<u32>)> {
+        let idx = self.serving_leg_index_for(session_key)?;
+        self.legs.get(idx)?.client.resolved_model_for(session_key)
     }
 
     fn health_notice(&self) -> Option<String> {
@@ -996,6 +1477,7 @@ impl ModelClient for FallbackClient {
                     &cancel,
                     AttemptOptions {
                         allow_retries: false,
+                        retry_override: None,
                         max_first_token_timeout,
                     },
                 )
@@ -1023,7 +1505,7 @@ impl ModelClient for FallbackClient {
                 bail!("the model call was cancelled");
             }
             let leg = &self.legs[idx];
-            if idx > 0 && leg.context_tokens > 0 && estimated_tokens > leg.context_tokens {
+            if idx > 0 && !leg.client.is_auto() && leg.context_tokens > 0 && estimated_tokens > leg.context_tokens {
                 tracing::warn!(
                     fallback = %leg.name,
                     estimated_tokens,
@@ -1127,6 +1609,7 @@ impl ModelClient for FallbackClient {
                         &cancel,
                         AttemptOptions {
                             allow_retries: false,
+                            retry_override: None,
                             max_first_token_timeout: None,
                         },
                     )
@@ -1424,7 +1907,7 @@ impl Accumulator {
 }
 
 /// The human part of an error body: `error.message`, `message`, or the raw text.
-fn server_message(body: &str) -> String {
+pub(crate) fn server_message(body: &str) -> String {
     let parsed: Option<Value> = serde_json::from_str(body).ok();
     let message = parsed.as_ref().and_then(|v| {
         let err = v.get("error")?;
@@ -1449,7 +1932,7 @@ fn clip(text: &str, max: usize) -> String {
     format!("{}…", &text[..end])
 }
 
-fn root_cause(e: &dyn std::error::Error) -> String {
+pub(crate) fn root_cause(e: &dyn std::error::Error) -> String {
     let mut cur = e;
     while let Some(next) = cur.source() {
         cur = next;
@@ -1463,10 +1946,25 @@ fn is_transient_status(status: reqwest::StatusCode) -> bool {
 
 fn is_context_length_error(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
-    lower.contains("context")
-        && ["exceed", "too long", "too large", "maximum context", "context length", "context size"]
-            .iter()
-            .any(|needle| lower.contains(needle))
+    if lower.contains("context deadline") || lower.contains("context cancel") {
+        return false;
+    }
+    (lower.contains("context")
+        && [
+            "context_length_exceeded",
+            "maximum context",
+            "max context",
+            "context length",
+            "context size",
+            "context window",
+            "context limit",
+            "exceeds the available context",
+            "exceeds context",
+            "too many tokens",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle)))
+        || (lower.contains("prompt") && (lower.contains("too long") || lower.contains("too large")))
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {

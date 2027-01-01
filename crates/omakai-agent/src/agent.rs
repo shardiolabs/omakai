@@ -65,6 +65,13 @@ const COMPACTED_USER_IMAGE_TEXT: &str = "[Earlier image omitted]";
 /// Fixed short placeholder replacing older audio clip payloads once watermark
 /// compaction advances past them, keeping text history and prompt-cache prefix stability.
 const COMPACTED_AUDIO_TEXT: &str = "[Earlier audio clip omitted]";
+/// Minimum byte length of an older step's `Role::Tool` payload eligible for in-turn truncation.
+const IN_TURN_TOOL_COMPACT_MIN_BYTES: usize = 2048;
+const IN_TURN_TOOL_HEAD_BYTES: usize = 768;
+const IN_TURN_TOOL_TAIL_BYTES: usize = 512;
+const IN_TURN_TOOL_TRUNCATED_NOTE: &str = "\n…[earlier tool output truncated to fit context window]…\n";
+/// Minimum completion token floor maintained when clamping `max_tokens` to fit `context_tokens`.
+const MIN_CLAMPED_COMPLETION_TOKENS: u32 = 256;
 /// Fallback byte-equivalent estimate for an image whose dimensions cannot be decoded (~1400 tokens).
 const FALLBACK_IMAGE_BYTES: usize = 5600;
 /// Fallback byte-equivalent estimate for an audio clip whose WAV header cannot be decoded (~1024 tokens).
@@ -138,6 +145,9 @@ pub struct Agent {
     /// blobs are replaced with `COMPACTED_AUDIO_TEXT` so multi-megabyte base64 audio clips
     /// are not re-sent on every subsequent step/turn.
     audio_cuts: Mutex<HashMap<String, i64>>,
+    /// Per session: monotonic watermark sequence number below which bulky `Role::Tool`
+    /// outputs (> 2 KiB) were deterministically truncated in-turn to fit the context window.
+    tool_cuts: Mutex<HashMap<String, i64>>,
     /// Per session with a running turn: the messages sent to steer that turn.
     steers: Mutex<HashMap<String, Inbox>>,
     next_turn: AtomicU64,
@@ -371,6 +381,7 @@ impl Agent {
             allowed: Mutex::default(),
             computer_sessions: Mutex::default(),
             audio_cuts: Mutex::default(),
+            tool_cuts: Mutex::default(),
             steers: Mutex::default(),
             next_turn: AtomicU64::new(1),
             turns: Default::default(),
@@ -551,7 +562,7 @@ impl Agent {
         }
         let active = self.deps.models.active().await;
         let reasoning_effort = active.as_ref().and_then(|m| self.reasoning_effort(m));
-        let context_tokens = active.map(|m| m.context_tokens).filter(|t| *t > 0).unwrap_or(DEFAULT_CONTEXT_TOKENS);
+        let mut context_tokens = active.map(|m| m.context_tokens).filter(|t| *t > 0).unwrap_or(DEFAULT_CONTEXT_TOKENS);
 
         let session = match &params.session {
             Some(id) => {
@@ -600,6 +611,10 @@ impl Agent {
         };
         let mut history = store.messages(&session.id, session.cut_seq)?;
         self.reconcile_interrupted_turn(&session.id, &mut history)?;
+        let prior_tool_cut = self.tool_cut_seq(&session.id);
+        if prior_tool_cut > 0 {
+            apply_tool_cut(&mut history, prior_tool_cut);
+        }
         let user = Message::user_with_media(prompt::user_message_with(&full_context, text, &commands), images, audio);
         let turn_start_seq = store.append(&session.id, &user)?;
         history.push((turn_start_seq, user));
@@ -669,12 +684,35 @@ impl Agent {
 
         let max_steps = sub.as_ref().map_or(self.deps.config.agent.max_steps, |sub| sub.max_steps).max(1);
         let max_active_secs = self.deps.config.agent.max_active_secs;
-        // What the server counted for the last request of this turn: the byte estimate
-        // runs low on code and JSON, and this is the real number.
-        let mut last_prompt_tokens: Option<u32> = None;
+        // What the server counted for the last request of this turn (`(prompt_tokens, effective_bytes)`):
+        // the byte estimate runs low on dense code and JSON, and this anchors subsequent steps.
+        let mut last_prompt_usage: Option<(u32, usize)> = None;
+        let mut exact_server_prompt_tokens: Option<u32> = None;
+        // Runtime context ceiling learned from an HTTP 400 context-overflow response, scoped
+        // to the active resolved model ID so `/models` over-reporting cannot overwrite it.
+        let mut server_ctx_ceiling: Option<(Option<String>, u32)> = None;
         let mut cut_off_recoveries = 0;
         let mut image_recoveries = 0;
         let mut make_room = false;
+        let mut force_in_turn_compact = false;
+        let sync_context_tokens = |context_tokens: &mut u32,
+                                   server_ctx_ceiling: &mut Option<(Option<String>, u32)>| {
+            let resolved = client.resolved_model_for(Some(&session.id));
+            let current_id = resolved.as_ref().map(|(id, _)| id.clone());
+            if let Some((ref ceil_id, _)) = *server_ctx_ceiling
+                && *ceil_id != current_id
+            {
+                *server_ctx_ceiling = None;
+            }
+            if let Some((_, Some(ctx))) = resolved
+                && ctx > 0
+            {
+                *context_tokens = ctx;
+            }
+            if let Some((_, ceil)) = *server_ctx_ceiling {
+                *context_tokens = (*context_tokens).min(ceil);
+            }
+        };
         for step in 0..max_steps {
             if cancel.is_cancelled() {
                 self.close_open_turn(&session.id, &history, CANCELLED_NOTE);
@@ -699,15 +737,27 @@ impl Agent {
             }
 
             let fixed_bytes = session.system_prompt.len() + prompt::COMPACTION_NOTE.len() + tools_bytes;
+            sync_context_tokens(&mut context_tokens, &mut server_ctx_ceiling);
             // No room left for an answer by the server's own count, or the last call came
             // back cut off: compact older tool screenshots first, then drop earlier turns
-            // if more room is still needed.
+            // if more room is still needed, and finally compact bulky tool outputs from
+            // earlier steps of the running turn when a single multi-step turn overflows.
             // The room an answer is given is capped at a quarter of the window: an answer
             // limit set as high as the window would otherwise read every prompt as full.
             let answer_room = self.deps.config.agent.max_output_tokens.min(context_tokens / 4);
-            let full = last_prompt_tokens.is_some_and(|used| used.saturating_add(answer_room) > context_tokens);
+            let pre_bytes = total_effective_bytes(&history, fixed_bytes, cuts);
+            let full = last_prompt_usage.is_some_and(|(toks, prev_bytes)| {
+                let added_toks =
+                    u32::try_from(pre_bytes.saturating_sub(prev_bytes).div_ceil(4)).unwrap_or(u32::MAX);
+                toks.saturating_add(added_toks).saturating_add(answer_room) > context_tokens
+            });
             let over_budget = exceeds_compaction_threshold(&history, fixed_bytes, context_tokens, cuts);
-            if make_room || full || over_budget {
+            if exact_server_prompt_tokens.is_none()
+                && (make_room || force_in_turn_compact || full || over_budget)
+            {
+                let had_urgent_room_request = make_room || force_in_turn_compact || full;
+                let force_tool_shrink = force_in_turn_compact;
+                force_in_turn_compact = false;
                 let mut stripped_media = false;
                 if let Some(next_image_cut) = choose_image_cut(&history, cuts.image.max(cuts.no_vision)) {
                     let stripped = history
@@ -739,9 +789,12 @@ impl Agent {
                         "audio history compacted: older audio clips replaced with placeholders"
                     );
                 }
+                if stripped_media {
+                    last_prompt_usage = None;
+                    exact_server_prompt_tokens = None;
+                }
                 let cut = if make_room || full {
                     make_room = false;
-                    last_prompt_tokens = None;
                     if !stripped_media || window_is_tight(&history, fixed_bytes, context_tokens, cuts) {
                         cut_to_this_turn(&history, turn_start_seq)
                     } else {
@@ -755,6 +808,8 @@ impl Agent {
                     let before = history.len();
                     history.retain(|(seq, _)| *seq >= cut);
                     compacted = true;
+                    last_prompt_usage = None;
+                    exact_server_prompt_tokens = None;
                     tracing::info!(
                         session = %session.id,
                         dropped_messages = before - history.len(),
@@ -762,12 +817,57 @@ impl Agent {
                         "history compacted: the oldest turns were dropped, so the next model call misses the prompt cache once"
                     );
                 }
+                let still_over_budget =
+                    exceeds_compaction_threshold(&history, fixed_bytes, context_tokens, cuts)
+                        || (had_urgent_room_request
+                            && window_is_tight(&history, fixed_bytes, context_tokens, cuts));
+                if force_tool_shrink || still_over_budget {
+                    let (compacted_tools, tool_watermark) = compact_in_turn_tool_outputs(
+                        &mut history,
+                        fixed_bytes,
+                        context_tokens,
+                        cuts,
+                        force_tool_shrink,
+                    );
+                    if compacted_tools > 0 {
+                        if let Some(wm) = tool_watermark {
+                            self.set_tool_cut_seq(&session.id, wm);
+                        }
+                        last_prompt_usage = None;
+                        exact_server_prompt_tokens = None;
+                        tracing::info!(
+                            session = %session.id,
+                            compacted_tool_outputs = compacted_tools,
+                            context_tokens,
+                            "in-turn tool history compacted: older bulky tool outputs truncated to fit context window"
+                        );
+                    }
+                }
             }
+
+            let sent_effective_bytes = total_effective_bytes(&history, fixed_bytes, cuts);
+            let configured_max_tokens = self.deps.config.agent.max_output_tokens;
+            let effective_max_tokens = if let Some(server_prompt) = exact_server_prompt_tokens.take() {
+                let avail = context_tokens
+                    .saturating_sub(server_prompt.saturating_add(32))
+                    .max(MIN_CLAMPED_COMPLETION_TOKENS);
+                configured_max_tokens.min(avail)
+            } else {
+                let est_prompt_tokens = estimate_prompt_tokens(sent_effective_bytes, last_prompt_usage);
+                if est_prompt_tokens.saturating_add(configured_max_tokens) <= context_tokens {
+                    configured_max_tokens
+                } else {
+                    let avail = context_tokens
+                        .saturating_sub(est_prompt_tokens.saturating_add(32))
+                        .max(MIN_CLAMPED_COMPLETION_TOKENS);
+                    configured_max_tokens.min(avail)
+                }
+            };
 
             let request = ChatRequest {
                 messages: request_messages(&session.system_prompt, compacted, &history, cuts),
                 tools: session.tools.clone(),
-                max_tokens: Some(self.deps.config.agent.max_output_tokens),
+                max_tokens: Some(effective_max_tokens),
                 temperature: None,
                 reasoning_effort: reasoning_effort.clone(),
                 session_key: Some(session.id.clone()),
@@ -813,6 +913,7 @@ impl Agent {
                 }
             };
             drop(slot);
+            sync_context_tokens(&mut context_tokens, &mut server_ctx_ceiling);
             let outcome = match outcome {
                 Some(Ok(outcome)) => outcome,
                 None | Some(Err(_)) if cancel.is_cancelled() => {
@@ -820,13 +921,63 @@ impl Agent {
                     store.append(&session.id, &Message::assistant(said, vec![]))?;
                     return reply(streamed, StopReason::Cancelled);
                 }
-                // The server could not read a tool call the model did not finish writing:
-                // it ran out of room. That must not end the turn, and it must not leave a
-                // session where every next message fails the same way. Make room, say what
-                // happened, and let the model try again.
+                // The server could not read a tool call the model did not finish writing,
+                // or rejected the prompt / `max_tokens` for exceeding `context_tokens`.
                 Some(Err(e)) if is_cut_off_call(&e) && cut_off_recoveries < MAX_CUT_OFF_RECOVERIES && !is_last_step => {
                     cut_off_recoveries += 1;
-                    tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's answer did not fit; trying again: {e:#}");
+                    let err_text = format!("{e:#}");
+                    if is_pre_gen_context_overflow(&err_text) {
+                        let prev_context_tokens = context_tokens;
+                        let (parsed_ctx, parsed_prompt) =
+                            parse_server_context_overflow(final_leg_error_segment(&err_text));
+                        if let Some(server_ctx) = parsed_ctx.filter(|&c| c > 0) {
+                            let current_id = client
+                                .resolved_model_for(Some(&session.id))
+                                .map(|(id, _)| id);
+                            let clamped_ceil = match &server_ctx_ceiling {
+                                Some((prev_id, prev_ceil)) if *prev_id == current_id => {
+                                    (*prev_ceil).min(server_ctx)
+                                }
+                                _ => server_ctx,
+                            };
+                            server_ctx_ceiling = Some((current_id, clamped_ceil));
+                            context_tokens = context_tokens.min(clamped_ceil);
+                        }
+                        let context_lowered = context_tokens < prev_context_tokens;
+                        let tight = window_is_tight(&history, fixed_bytes, context_tokens, cuts);
+                        let has_compactable = has_compactable_in_turn_tools(&history);
+                        if let Some(prompt_toks) = parsed_prompt {
+                            if prompt_toks.saturating_add(MIN_CLAMPED_COMPLETION_TOKENS) <= context_tokens {
+                                exact_server_prompt_tokens = Some(prompt_toks);
+                                last_prompt_usage = Some((prompt_toks, sent_effective_bytes));
+                            } else {
+                                make_room = true;
+                                force_in_turn_compact = true;
+                            }
+                            tracing::warn!(
+                                session = %session.id,
+                                step,
+                                attempt = cut_off_recoveries,
+                                context_tokens,
+                                prompt_tokens = prompt_toks,
+                                "model rejected request for context length; adjusting budget and retrying: {err_text}"
+                            );
+                            continue;
+                        }
+                        if context_lowered || tight || has_compactable {
+                            make_room = tight;
+                            force_in_turn_compact = has_compactable || tight;
+                            tracing::warn!(
+                                session = %session.id,
+                                step,
+                                attempt = cut_off_recoveries,
+                                context_tokens,
+                                "model rejected request for context length; compacting history and retrying: {err_text}"
+                            );
+                            continue;
+                        }
+                    }
+                    tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's answer did not fit; trying again: {err_text}");
                     make_room = window_is_tight(&history, fixed_bytes, context_tokens, cuts);
                     let note = Message::user(CUT_OFF_NOTE);
                     let seq = store.append(&session.id, &note)?;
@@ -897,7 +1048,7 @@ impl Agent {
             }
 
             let usage = &outcome.usage;
-            last_prompt_tokens = (usage.prompt_tokens > 0).then_some(usage.prompt_tokens);
+            last_prompt_usage = (usage.prompt_tokens > 0).then_some((usage.prompt_tokens, sent_effective_bytes));
             let _ = events
                 .send(Event::Metrics {
                     metrics: TurnMetrics {
@@ -1085,12 +1236,16 @@ impl Agent {
                 if !self.missing_persisted_tools(&session.tools).is_empty() {
                     return Ok(()); // incompatible with current profile; leave stored session untouched
                 }
-                let history = self.deps.store.messages(&session.id, session.cut_seq)?;
+                let mut history = self.deps.store.messages(&session.id, session.cut_seq)?;
                 if history.last().is_some_and(|(_, m)| {
                     matches!(m.role, Role::User | Role::Tool)
                         || (m.role == Role::Assistant && !m.tool_calls.is_empty())
                 }) {
                     return Ok(()); // a turn is open or crash-interrupted; prime stays read-only
+                }
+                let prior_tool_cut = self.tool_cut_seq(&session.id);
+                if prior_tool_cut > 0 {
+                    apply_tool_cut(&mut history, prior_tool_cut);
                 }
                 let cuts = MediaCuts {
                     image: session.image_cut_seq,
@@ -2038,6 +2193,24 @@ impl Agent {
         }
     }
 
+    fn tool_cut_seq(&self, session: &str) -> i64 {
+        self.tool_cuts.lock().unwrap_or_else(|p| p.into_inner()).get(session).copied().unwrap_or(0)
+    }
+
+    fn set_tool_cut_seq(&self, session: &str, seq: i64) {
+        let mut cuts = self.tool_cuts.lock().unwrap_or_else(|p| p.into_inner());
+        if !cuts.contains_key(session)
+            && cuts.len() >= MAX_ALLOWED_SESSIONS
+            && let Some(evict) = cuts.keys().next().cloned()
+        {
+            cuts.remove(&evict);
+        }
+        let entry = cuts.entry(session.to_string()).or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+        }
+    }
+
     fn site_allowed(&self, turn: &Turn<'_>, site: &str) -> bool {
         turn.sites.lock().unwrap_or_else(|p| p.into_inner()).contains(site) || self.deps.store.is_site_allowed(site)
     }
@@ -2851,15 +3024,264 @@ fn cut_to_this_turn(history: &[(i64, Message)], turn_start_seq: i64) -> Option<i
     (first < turn_start_seq && history.iter().any(|(seq, _)| *seq == turn_start_seq)).then_some(turn_start_seq)
 }
 
+fn estimate_prompt_tokens(current_bytes: usize, last_prompt_usage: Option<(u32, usize)>) -> u32 {
+    match last_prompt_usage {
+        Some((toks, prev_bytes)) => {
+            let added_bytes = current_bytes.saturating_sub(prev_bytes);
+            let added_toks = u32::try_from(added_bytes.div_ceil(4)).unwrap_or(u32::MAX);
+            toks.saturating_add(added_toks)
+        }
+        None => u32::try_from(current_bytes.div_ceil(4)).unwrap_or(u32::MAX),
+    }
+}
+
+fn is_truncated_tool_call_error(lower: &str) -> bool {
+    lower.contains("failed to parse tool call")
+        || (lower.contains("tool call") && lower.contains("parse error"))
+}
+
+fn has_go_context_timeout_or_cancel(lower: &str) -> bool {
+    lower.contains("context deadline") || lower.contains("context cancel")
+}
+
+fn has_gateway_timeout_or_rate_status(lower: &str) -> bool {
+    ["http 408", "http 429", "http 500", "http 502", "http 504"]
+        .iter()
+        .any(|code| lower.contains(code))
+}
+
+fn final_leg_error_segment(raw: &str) -> &str {
+    raw.rsplit("; fallback ").next().unwrap_or(raw)
+}
+
 /// True when a model call failed for want of room: the server could not read a tool call
 /// the model had not finished writing (llama.cpp says so in these words when the answer
 /// hits the token limit or the end of the window in the middle of the arguments), or it
 /// refused a prompt that no longer fits the window.
 fn is_cut_off_call(error: &anyhow::Error) -> bool {
-    let text = format!("{error:#}").to_lowercase();
-    let cut_off = text.contains("failed to parse tool call") || (text.contains("tool call") && text.contains("parse error"));
-    let too_long = text.contains("context") && ["exceed", "too long", "too large", "maximum context", "context length", "context size"].iter().any(|w| text.contains(w));
-    cut_off || too_long
+    let raw = format!("{error:#}");
+    let seg = final_leg_error_segment(&raw);
+    let lower = seg.to_ascii_lowercase();
+    if has_go_context_timeout_or_cancel(&lower) {
+        return false;
+    }
+    if is_truncated_tool_call_error(&lower) {
+        return true;
+    }
+    is_pre_gen_context_overflow(seg)
+}
+
+fn is_pre_gen_context_overflow(raw: &str) -> bool {
+    let seg = final_leg_error_segment(raw);
+    let lower = seg.to_ascii_lowercase();
+    if is_truncated_tool_call_error(&lower) || has_go_context_timeout_or_cancel(&lower) {
+        return false;
+    }
+    let (parsed_ctx, parsed_prompt) = parse_server_context_overflow(seg);
+    if parsed_ctx.is_some() || parsed_prompt.is_some() {
+        return true;
+    }
+    if has_gateway_timeout_or_rate_status(&lower) {
+        return false;
+    }
+    let is_client_rejection_status = lower.contains("http 400")
+        || lower.contains("http 413")
+        || lower.contains("http 422")
+        || (lower.contains("http 503")
+            && (lower.contains("available context size")
+                || lower.contains("maximum context length")
+                || lower.contains("context_length_exceeded")));
+    is_client_rejection_status
+        && [
+            "maximum context length",
+            "context_length_exceeded",
+            "context length",
+            "context size",
+            "maximum context",
+            "context window",
+            "prompt is too long",
+        ]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+fn parse_grouped_token_u32(token: &str) -> Option<u32> {
+    if token.is_empty() {
+        return None;
+    }
+    if token.bytes().all(|b| b.is_ascii_digit()) {
+        return token.parse::<u32>().ok().filter(|&n| n > 0);
+    }
+    let mut parts = token.split(',');
+    let first = parts.next()?;
+    if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut digits = String::from(first);
+    for group in parts {
+        if group.len() != 3 || !group.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.push_str(group);
+    }
+    digits.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn leading_u32(s: &str) -> Option<u32> {
+    let trimmed = s.trim_start_matches([' ', '(', ':']);
+    let raw: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ',')
+        .collect();
+    parse_grouped_token_u32(raw.trim_end_matches(','))
+}
+
+fn trailing_u32(s: &str) -> Option<u32> {
+    let trimmed = s.trim_end_matches([' ', '(']);
+    let raw_rev: String = trimmed
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit() || *c == ',')
+        .collect();
+    let raw: String = raw_rev.chars().rev().collect();
+    parse_grouped_token_u32(raw.trim_start_matches(','))
+}
+
+/// Extract `(max_context_tokens, prompt_tokens)` from structured HTTP 400 context-length
+/// error messages (SGLang, vLLM, OpenAI, Shardio).
+fn parse_server_context_overflow(raw: &str) -> (Option<u32>, Option<u32>) {
+    let lower = raw.to_ascii_lowercase();
+    let max_ctx = [
+        "maximum context length is",
+        "max context length is",
+        "context length is",
+        "model's context length (",
+        "maximum context size is",
+    ]
+    .iter()
+    .find_map(|prefix| {
+        let (_, after) = lower.split_once(prefix)?;
+        leading_u32(after)
+    });
+
+    let prompt_tokens = [" in the prompt", " in the messages", " prompt tokens"]
+        .iter()
+        .find_map(|suffix| {
+            let (before, _) = lower.split_once(suffix)?;
+            trailing_u32(before)
+        })
+        .or_else(|| {
+            ["messages resulted in", "request resulted in", "the input ("]
+                .iter()
+                .find_map(|prefix| {
+                    let (_, after) = lower.split_once(prefix)?;
+                    leading_u32(after)
+                })
+        });
+
+    (max_ctx, prompt_tokens)
+}
+
+fn ceil_boundary(text: &str, mut at: usize) -> usize {
+    at = at.min(text.len());
+    while at < text.len() && !text.is_char_boundary(at) {
+        at += 1;
+    }
+    at
+}
+
+fn truncate_bulky_tool_content(text: &str) -> Option<String> {
+    if text.len() <= IN_TURN_TOOL_COMPACT_MIN_BYTES {
+        return None;
+    }
+    let head_end = floor_boundary(text, IN_TURN_TOOL_HEAD_BYTES);
+    let tail_start = ceil_boundary(text, text.len().saturating_sub(IN_TURN_TOOL_TAIL_BYTES)).max(head_end);
+    let truncated = format!(
+        "{}{IN_TURN_TOOL_TRUNCATED_NOTE}{}",
+        &text[..head_end],
+        &text[tail_start..]
+    );
+    (truncated.len() < text.len()).then_some(truncated)
+}
+
+fn apply_tool_cut(history: &mut [(i64, Message)], tool_cut_seq: i64) {
+    for (seq, msg) in history.iter_mut() {
+        if *seq >= tool_cut_seq {
+            break;
+        }
+        if msg.role == Role::Tool
+            && let Some(shortened) = truncate_bulky_tool_content(&msg.content)
+        {
+            msg.content = shortened;
+        }
+    }
+}
+
+fn has_compactable_in_turn_tools(history: &[(i64, Message)]) -> bool {
+    let Some(latest_assistant_seq) = history
+        .iter()
+        .rev()
+        .find(|(_, m)| m.role == Role::Assistant)
+        .map(|(seq, _)| *seq)
+    else {
+        return false;
+    };
+    history
+        .iter()
+        .take_while(|(seq, _)| *seq < latest_assistant_seq)
+        .any(|(_, m)| m.role == Role::Tool && m.content.len() > IN_TURN_TOOL_COMPACT_MIN_BYTES)
+}
+
+/// Compact older bulky `Role::Tool` messages (> 2048 bytes) from earlier steps — oldest
+/// first, never touching tool results from the latest step (`seq > latest_assistant_seq`) —
+/// until total estimated bytes fit within `context_tokens * 4 * COMPACT_TO`.
+fn compact_in_turn_tool_outputs(
+    history: &mut [(i64, Message)],
+    fixed_bytes: usize,
+    context_tokens: u32,
+    cuts: MediaCuts,
+    force_shrink: bool,
+) -> (usize, Option<i64>) {
+    let Some(latest_assistant_seq) = history
+        .iter()
+        .rev()
+        .find(|(_, m)| m.role == Role::Assistant)
+        .map(|(seq, _)| *seq)
+    else {
+        return (0, None);
+    };
+    let mut total = total_effective_bytes(history, fixed_bytes, cuts);
+    let nominal_target = (context_tokens as f64 * 4.0 * COMPACT_TO) as usize;
+    let target_bytes = if force_shrink && total <= nominal_target {
+        total.saturating_mul(3) / 4
+    } else {
+        nominal_target
+    };
+    if total <= target_bytes {
+        return (0, None);
+    }
+    let mut compacted_count = 0usize;
+    let mut watermark: Option<i64> = None;
+    for (seq, msg) in history.iter_mut() {
+        if *seq >= latest_assistant_seq {
+            break;
+        }
+        if msg.role != Role::Tool || msg.content.len() <= IN_TURN_TOOL_COMPACT_MIN_BYTES {
+            continue;
+        }
+        let before = effective_message_bytes(*seq, msg, cuts);
+        if let Some(shortened) = truncate_bulky_tool_content(&msg.content) {
+            msg.content = shortened;
+            let after = effective_message_bytes(*seq, msg, cuts);
+            total = total.saturating_sub(before.saturating_sub(after));
+            compacted_count += 1;
+            watermark = Some(*seq + 1);
+            if total <= target_bytes {
+                break;
+            }
+        }
+    }
+    (compacted_count, watermark)
 }
 
 /// True when the model endpoint rejected a request because the active model does not accept
@@ -3333,5 +3755,66 @@ mod tests {
         ] {
             assert!(!is_unsupported_image_error(&anyhow!("{other_400}")), "must NOT misclassify non-vision 400: {other_400}");
         }
+    }
+
+    #[test]
+    fn parses_server_context_overflow_messages_and_compacts_older_in_turn_tool_outputs() {
+        let live_err = "the model endpoint returned HTTP 400: This model's maximum context length is 32768 tokens, and this request is 40460 tokens (32268 in the prompt, 8192 for the completion). Shorten the prompt or lower max_tokens.";
+        assert!(is_pre_gen_context_overflow(live_err));
+        assert_eq!(parse_server_context_overflow(live_err), (Some(32768), Some(32268)));
+        assert_eq!(
+            parse_server_context_overflow(
+                "HTTP 400: This model's maximum context length is 32,768 tokens (32,268 in the prompt, 8,192 for the completion)."
+            ),
+            (Some(32768), Some(32268))
+        );
+        assert!(
+            !is_cut_off_call(&anyhow!("the model endpoint returned HTTP 504: context deadline exceeded")),
+            "Go proxy HTTP 504 context deadline exceeded must never be treated as a cut-off or context overflow"
+        );
+        assert!(
+            !is_cut_off_call(&anyhow!("the model endpoint returned HTTP 502: upstream context canceled")),
+            "context canceled must never be treated as a cut-off or context overflow"
+        );
+        assert_eq!(
+            parse_server_context_overflow(
+                "This model's maximum context length is 65536 tokens. However, your messages resulted in 66100 tokens."
+            ),
+            (Some(65536), Some(66100))
+        );
+        assert_eq!(
+            parse_server_context_overflow(
+                "The input (34000 tokens) is longer than the model's context length (32768 tokens)."
+            ),
+            (Some(32768), Some(34000))
+        );
+
+        // Multi-byte UTF-8 boundary check + preserving latest step's bulky tool output untouched.
+        let bulky_old_1 = format!("HEAD-1-{}", "é".repeat(22_000));
+        let bulky_old_2 = format!("HEAD-2-{}", "✓".repeat(16_000));
+        let small_old = "small-tool-result".to_string();
+        let bulky_latest = format!("LATEST-{}", "x".repeat(44_000));
+        let call = |id: &str| vec![ToolCall { id: id.into(), name: "shell".into(), arguments: "{}".into() }];
+        let mut history = vec![
+            (1, Message::user("inspect cluster")),
+            (2, Message::assistant("", call("c1"))),
+            (3, Message::tool_result("c1", bulky_old_1.clone())),
+            (4, Message::assistant("", call("c2"))),
+            (5, Message::tool_result("c2", small_old.clone())),
+            (6, Message::assistant("", call("c3"))),
+            (7, Message::tool_result("c3", bulky_old_2.clone())),
+            (8, Message::assistant("", call("c4"))),
+            (9, Message::tool_result("c4", bulky_latest.clone())),
+        ];
+
+        let (count, wm) = compact_in_turn_tool_outputs(&mut history, 4000, 32768, MediaCuts::default(), false);
+        assert_eq!(count, 2);
+        assert_eq!(wm, Some(8));
+        assert!(history[2].1.content.starts_with("HEAD-1-"));
+        assert!(history[2].1.content.contains(IN_TURN_TOOL_TRUNCATED_NOTE));
+        assert!(history[2].1.content.len() <= IN_TURN_TOOL_COMPACT_MIN_BYTES);
+        assert_eq!(history[4].1.content, small_old, "small tool output (<= 2 KiB) must stay untouched");
+        assert!(history[6].1.content.contains(IN_TURN_TOOL_TRUNCATED_NOTE));
+        assert_eq!(history[8].1.content, bulky_latest, "latest step's tool output must NEVER be truncated");
     }
 }

@@ -1741,3 +1741,524 @@ async fn cloud_fallback_strips_local_reasoning_effort_and_continues_past_fallbac
     assert!(fb1_json.get("reasoning_effort").is_none(), "cloud fallback 1 must omit reasoning_effort: {fb1_json}");
     assert!(fb2_json.get("reasoning_effort").is_none(), "cloud fallback 2 must omit reasoning_effort: {fb2_json}");
 }
+
+#[tokio::test]
+async fn auto_model_discovers_v1_models_sticks_session_and_caches_within_ttl() {
+    let models_json = r#"{
+        "object": "list",
+        "data": [
+            {
+                "id": "muse-glimmer-1.5-30b",
+                "context_length": 65536,
+                "shardio": {
+                    "availability_state": "temporarily_unavailable",
+                    "class": "reasoning",
+                    "supports_tools": true
+                }
+            },
+            {
+                "id": "bge-m3",
+                "context_length": 8192,
+                "shardio": {
+                    "availability_state": "available",
+                    "class": "embed",
+                    "supports_tools": false
+                }
+            },
+            {
+                "id": "clef-flash",
+                "context_length": 16384,
+                "shardio": {
+                    "availability_state": "available",
+                    "class": "small",
+                    "supports_tools": false
+                }
+            },
+            {
+                "id": "gemma4-26b-a4b",
+                "context_length": 65536,
+                "shardio": {
+                    "availability_state": "available",
+                    "class": "mid",
+                    "supports_tools": true
+                }
+            },
+            {
+                "id": "qwen4-35b-a3b",
+                "context_length": 32768,
+                "shardio": {
+                    "availability_state": "available",
+                    "class": "reasoning",
+                    "supports_tools": true
+                }
+            }
+        ]
+    }"#;
+
+    let fake = serve(vec![
+        Resp::json(200, models_json),
+        Resp::sse(&[&text_chunk("turn-1"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("turn-2"), STOP, DONE]),
+    ])
+    .await;
+
+    let client = OpenAiClient::new(&fake.url, Some("sk-auto".into()), "auto")
+        .with_retry_policy(no_retry());
+    assert_eq!(client.resolved_model(), None);
+
+    let mut req1 = request();
+    req1.session_key = Some("sess-a".into());
+    let (out1, _) = run_model_client(&client, req1, CancellationToken::new()).await;
+    assert_eq!(out1.unwrap().message.content, "turn-1");
+    assert_eq!(
+        client.resolved_model(),
+        Some(("qwen4-35b-a3b".to_string(), Some(32768)))
+    );
+
+    // Second turn with the same session_key reuses the cached snapshot (no extra GET /v1/models)
+    // and keeps sticky session affinity even when `prefer_models` would prefer another model for new sessions.
+    let mut req2 = request();
+    req2.session_key = Some("sess-a".into());
+    let (out2, _) = run_model_client(&client, req2, CancellationToken::new()).await;
+    assert_eq!(out2.unwrap().message.content, "turn-2");
+
+    let heads = fake.headers.lock().unwrap().clone();
+    assert_eq!(heads.len(), 3, "expected 1 GET /models + 2 POST /chat/completions: {heads:?}");
+    assert!(heads[0].starts_with("get /v1/models ") && heads[0].contains("authorization: bearer sk-auto"));
+    assert!(heads[1].starts_with("post /v1/chat/completions ") && heads[1].contains("authorization: bearer sk-auto"));
+    assert!(heads[2].starts_with("post /v1/chat/completions "));
+
+    let reqs = fake.requests.lock().unwrap().clone();
+    let chat1: serde_json::Value = serde_json::from_str(&reqs[1]).unwrap();
+    let chat2: serde_json::Value = serde_json::from_str(&reqs[2]).unwrap();
+    assert_eq!(chat1["model"], "qwen4-35b-a3b");
+    assert_eq!(chat2["model"], "qwen4-35b-a3b");
+}
+
+#[tokio::test]
+async fn auto_model_intra_endpoint_failover_cools_failed_candidate_refreshes_once_and_isolates_effort() {
+    let models_initial = r#"{
+        "data": [
+            {"id": "qwen4-35b-a3b", "context_length": 32768, "shardio": {"availability_state": "available", "class": "reasoning", "supports_tools": true}},
+            {"id": "gemma4-26b-a4b", "context_length": 65536, "shardio": {"availability_state": "available", "class": "mid", "supports_tools": true}}
+        ]
+    }"#;
+    let effort_refusal = r#"{"error":{"message":"unsupported reasoning_effort 'minimal'; supported levels: low, medium, high"}}"#;
+
+    let fake = serve(vec![
+        // 1. Initial GET /v1/models
+        Resp::json(200, models_initial),
+        // 2. Candidate A (qwen4-35b-a3b) refuses `minimal` -> adapts per-model to `low`...
+        Resp::json(400, effort_refusal),
+        // 3. ...then fails with 503 on retry (`allow_retries: false` disables transient 503 retries here, or 1 fast retry)
+        Resp::json(503, r#"{"error":{"message":"no warm workers for qwen4"}}"#),
+        Resp::json(503, r#"{"error":{"message":"no warm workers for qwen4"}}"#),
+        // 4. Mid-failover force-refresh GET /v1/models once!
+        Resp::json(200, models_initial),
+        // 5. Candidate B (gemma4-26b-a4b) receives original `reasoning_effort = "minimal"` (no bleed from A!) and succeeds!
+        Resp::sse(&[&text_chunk("served-by-gemma4"), STOP, DONE]),
+    ])
+    .await;
+
+    let client = OpenAiClient::new(&fake.url, None, "auto").with_retry_policy(fast_retry());
+    let mut req = request();
+    req.session_key = Some("sess-failover".into());
+    req.reasoning_effort = Some("minimal".into());
+
+    let (out, _) = run_model_client(&client, req, CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "served-by-gemma4");
+    assert_eq!(
+        client.resolved_model(),
+        Some(("gemma4-26b-a4b".to_string(), Some(65536)))
+    );
+
+    let heads = fake.headers.lock().unwrap().clone();
+    let get_count = heads.iter().filter(|h| h.starts_with("get /v1/models ")).count();
+    assert_eq!(get_count, 2, "must fetch /v1/models initially and refresh once on 503: {heads:?}");
+
+    let reqs = fake.requests.lock().unwrap().clone();
+    let last_chat: serde_json::Value = serde_json::from_str(reqs.last().unwrap()).unwrap();
+    assert_eq!(last_chat["model"], "gemma4-26b-a4b");
+    assert_eq!(
+        last_chat["reasoning_effort"], "minimal",
+        "nearest_effort adaptation on candidate A must not bleed into candidate B"
+    );
+}
+
+#[tokio::test]
+async fn auto_model_cross_endpoint_fallback_on_empty_pool_or_401_sets_key_rejected() {
+    // 1. Primary "auto" endpoint has 0 "available" models -> seamlessly fails over to `openrouter`.
+    let zero_available = r#"{
+        "data": [
+            {"id": "muse-glimmer-1.5-30b", "shardio": {"availability_state": "temporarily_unavailable", "supports_tools": true}},
+            {"id": "bge-m3", "shardio": {"availability_state": "available", "class": "embed", "supports_tools": false}}
+        ]
+    }"#;
+    let primary_empty = serve(vec![Resp::json(200, zero_available)]).await;
+    let openrouter = serve(vec![Resp::sse(&[&text_chunk("from-openrouter"), STOP, DONE])]).await;
+
+    let chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "shardio".into(),
+            context_tokens: 32768,
+            is_local: false,
+            client: OpenAiClient::new(&primary_empty.url, Some("sk-shardio".into()), "auto")
+                .with_retry_policy(no_retry()),
+        },
+        FallbackLeg {
+            name: "openrouter".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&openrouter.url, Some("sk-or".into()), "qwen/qwen3-coder")
+                .with_retry_policy(no_retry()),
+        },
+    ]);
+
+    let (out, _) = run_model_client(&chain, request(), CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "from-openrouter");
+    assert!(chain.key_rejected_legs().is_empty());
+    assert_eq!(chain.active_fallback_leg().as_deref(), Some("openrouter"));
+    assert_eq!(
+        primary_empty.headers.lock().unwrap().len(),
+        1,
+        "cold primary with 0 available models should fetch /v1/models once and immediately fail over"
+    );
+
+    // 2. Auth failure (HTTP 401) on GET /v1/models sets `key_rejected` health notice on FallbackClient and fails over!
+    let primary_401 = serve(vec![Resp::json(401, r#"{"error":{"message":"invalid bearer token"}}"#)]).await;
+    let openrouter_2 = serve(vec![Resp::sse(&[&text_chunk("from-openrouter-after-401"), STOP, DONE])]).await;
+    let auth_chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "shardio".into(),
+            context_tokens: 32768,
+            is_local: false,
+            client: OpenAiClient::new(&primary_401.url, Some("sk-bad".into()), "auto")
+                .with_retry_policy(no_retry()),
+        },
+        FallbackLeg {
+            name: "openrouter".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&openrouter_2.url, Some("sk-or".into()), "qwen/qwen3-coder")
+                .with_retry_policy(no_retry()),
+        },
+    ]);
+
+    let (out_auth, _) = run_model_client(&auth_chain, request(), CancellationToken::new()).await;
+    assert_eq!(out_auth.unwrap().message.content, "from-openrouter-after-401");
+    assert_eq!(auth_chain.key_rejected_legs(), vec!["shardio".to_string()]);
+    let notice = auth_chain.health_notice().expect("health notice present");
+    assert!(notice.contains("API key rejected on shardio"), "{notice}");
+    assert!(notice.contains("serving via fallback `openrouter`"), "{notice}");
+}
+
+#[tokio::test]
+async fn auto_model_context_overflow_rescues_on_larger_candidate_and_vision_keeps_tier_0_fallback() {
+    // 1. Candidate A (32k) hits context-length HTTP 400 -> fails over to healthy Candidate B (131k) and succeeds.
+    let models_two_windows = r#"{
+        "data": [
+            {"id": "qwen4-35b-a3b", "context_length": 32768, "shardio": {"availability_state": "available", "class": "reasoning", "supports_tools": true}},
+            {"id": "qwen3.5-long", "context_length": 131072, "shardio": {"availability_state": "available", "class": "mid", "supports_tools": true}}
+        ]
+    }"#;
+    let fake_rescue = serve(vec![
+        Resp::json(200, models_two_windows),
+        Resp::json(
+            400,
+            r#"{"error":{"message":"This model's maximum context length is 32768 tokens, and this request is 35000 tokens."}}"#,
+        ),
+        Resp::sse(&[&text_chunk("rescued-by-131k"), STOP, DONE]),
+    ])
+    .await;
+
+    let client_rescue = OpenAiClient::new(&fake_rescue.url, None, "auto").with_retry_policy(no_retry());
+    let (out, _) = run_model_client(&client_rescue, request(), CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "rescued-by-131k");
+    assert_eq!(
+        client_rescue.resolved_model(),
+        Some(("qwen3.5-long".to_string(), Some(131072)))
+    );
+
+    // 2. When NO larger-context candidate exists, updates `resolved_model()` to the smaller candidate's real window
+    // and returns `PermanentRequest` so `Agent` compacts immediately.
+    let models_only_32k = r#"{
+        "data": [
+            {"id": "qwen4-35b-a3b", "context_length": 32768, "shardio": {"availability_state": "available", "class": "reasoning", "supports_tools": true}}
+        ]
+    }"#;
+    let fake_perm = serve(vec![
+        Resp::json(200, models_only_32k),
+        Resp::json(
+            400,
+            r#"{"error":{"message":"This model's maximum context length is 32768 tokens, and this request is 40460 tokens."}}"#,
+        ),
+    ])
+    .await;
+    let client_perm = OpenAiClient::new(&fake_perm.url, None, "auto").with_retry_policy(no_retry());
+    let err = run_model_client(&client_perm, request(), CancellationToken::new())
+        .await
+        .0
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("maximum context length is 32768"));
+    assert_eq!(
+        client_perm.resolved_model(),
+        Some(("qwen4-35b-a3b".to_string(), Some(32768)))
+    );
+
+    // 3. Vision turn when ONLY `supports_vision: false` models exist tries tier-0 text-only model and
+    // returns HTTP 400 `PermanentRequest` rather than failing over to a 402 fallback leg.
+    let text_only_pool = r#"{
+        "data": [
+            {"id": "qwen4-35b-a3b", "context_length": 32768, "shardio": {"availability_state": "available", "class": "reasoning", "supports_tools": true, "supports_vision": false}}
+        ]
+    }"#;
+    let primary_text_only = serve(vec![
+        Resp::json(200, text_only_pool),
+        Resp::json(400, r#"{"error":{"message":"The model 'qwen4-35b-a3b' does not support image input."}}"#),
+    ])
+    .await;
+    let broken_402_fb = serve(vec![Resp::json(402, r#"{"error":{"message":"insufficient credits"}}"#)]).await;
+    let vision_chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "shardio".into(),
+            context_tokens: 32768,
+            is_local: false,
+            client: OpenAiClient::new(&primary_text_only.url, Some("sk-1".into()), "auto")
+                .with_retry_policy(no_retry()),
+        },
+        FallbackLeg {
+            name: "openrouter".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&broken_402_fb.url, Some("sk-2".into()), "vision-fb")
+                .with_retry_policy(no_retry()),
+        },
+    ]);
+    let mut img_req = request();
+    img_req.messages.push(Message::user_with_images(
+        "describe screenshot",
+        vec![omakai_core::ImagePart {
+            mime: "image/png".into(),
+            data_base64: "iVBORw0KGgo=".into(),
+        }],
+    ));
+    let vision_err = run_model_client(&vision_chain, img_req, CancellationToken::new())
+        .await
+        .0
+        .unwrap_err();
+    assert!(
+        format!("{vision_err:#}").contains("does not support image input"),
+        "expected HTTP 400 unsupported-image error from primary tier-0 model, got: {vision_err:#}"
+    );
+    assert!(
+        broken_402_fb.requests.lock().unwrap().is_empty(),
+        "PermanentRequest on primary leg must not fail over to 402 fallback"
+    );
+}
+
+#[tokio::test]
+async fn auto_model_learns_runtime_context_ceiling_per_session_context_and_stale_snapshot_fallback() {
+    // 1. `/models` overstates `meta.n_ctx_train = 65536`, while `/chat/completions` returns HTTP 400
+    // stating `maximum context length is 32,768 tokens`: `resolved_model` & `resolved_model_for` clamp to 32768
+    // and retain that ceiling even after a fresh `/models` refresh!
+    let overstated_models = r#"{
+        "data": [
+            {"id": "local.gguf", "meta": {"n_ctx_train": 65536}},
+            {"id": "big-cloud", "context_length": 262144}
+        ]
+    }"#;
+    let fake_ceil = serve(vec![
+        Resp::json(200, overstated_models),
+        // Large prompt (> 65536) picks `big-cloud` (262144) for sess-big
+        Resp::sse(&[&text_chunk("big-ok"), STOP, DONE]),
+        // Small prompt with `prefer_models = ["local.gguf"]` picks `local.gguf` (65536) for sess-small
+        Resp::sse(&[&text_chunk("small-ok"), STOP, DONE]),
+    ])
+    .await;
+
+    let per_session_client = OpenAiClient::new(&fake_ceil.url, None, "auto")
+        .with_prefer_models(vec!["local.gguf".into()])
+        .with_retry_policy(no_retry());
+    let mut big_req = request();
+    big_req.session_key = Some("sess-big".into());
+    big_req.messages.push(Message::user("x".repeat(280_000)));
+    let (big_out, _) = run_model_client(&per_session_client, big_req, CancellationToken::new()).await;
+    assert_eq!(big_out.unwrap().message.content, "big-ok");
+    assert_eq!(
+        per_session_client.resolved_model_for(Some("sess-big")),
+        Some(("big-cloud".into(), Some(262144)))
+    );
+
+    let mut small_req = request();
+    small_req.session_key = Some("sess-small".into());
+    let (small_out, _) = run_model_client(&per_session_client, small_req, CancellationToken::new()).await;
+    assert_eq!(small_out.unwrap().message.content, "small-ok");
+    assert_eq!(
+        per_session_client.resolved_model_for(Some("sess-small")),
+        Some(("local.gguf".into(), Some(65536)))
+    );
+    assert_eq!(
+        per_session_client.resolved_model_for(Some("sess-big")),
+        Some(("big-cloud".into(), Some(262144))),
+        "Session A's smaller model must not overwrite Session B's 262k context window"
+    );
+
+    // Single-model overstated `/models` clamps `resolved_model_for` to 32768 on HTTP 400 and keeps 32768 across TTL refresh:
+    let single_overstated = r#"{"data": [{"id": "local.gguf", "meta": {"n_ctx_train": 65536}}]}"#;
+    let fake_single = serve(vec![
+        Resp::json(200, single_overstated),
+        Resp::json(
+            400,
+            r#"{"error":{"message":"This model's maximum context length is 32,768 tokens, and this request is 40,460 tokens (32,268 in the prompt, 8,192 for the completion)."}}"#,
+        ),
+        // 1st expired refresh (`warm_auto()`) returns 503 -> stale fallback + arms 10s warm backoff.
+        Resp::json(503, r#"{"error":{"message":"catalog temporarily down"}}"#),
+        // 2nd expired refresh (`run_model_client`) returns 503 -> stale fallback -> serves chat!
+        Resp::json(503, r#"{"error":{"message":"catalog temporarily down"}}"#),
+        Resp::sse(&[&text_chunk("retry-with-clamped-max-tokens"), STOP, DONE]),
+        // 3rd expired refresh returns fresh 200 OK overstating 65536 -> `apply_ceilings_to_snapshot` keeps 32768!
+        Resp::json(200, single_overstated),
+        Resp::sse(&[&text_chunk("fresh-refresh-kept-ceiling"), STOP, DONE]),
+    ])
+    .await;
+
+    let single_client = OpenAiClient::new(&fake_single.url, None, "auto").with_retry_policy(no_retry());
+    let mut s_req = request();
+    s_req.session_key = Some("sess-local".into());
+    let err = run_model_client(&single_client, s_req.clone(), CancellationToken::new())
+        .await
+        .0
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("32,768"));
+    assert_eq!(
+        single_client.resolved_model_for(Some("sess-local")),
+        Some(("local.gguf".into(), Some(32768))),
+        "HTTP 400 runtime ceiling must clamp overstated /models 65536 down to 32768"
+    );
+
+    // Expire snapshot past 60s TTL; warm_auto() hits 503 on GET /v1/models, falls back to stale snapshot, AND sets 10s warm backoff!
+    single_client.expire_auto_snapshot_for_test(Duration::from_secs(120));
+    let before_warm = fake_single.headers.lock().unwrap().len();
+    single_client.warm_auto().await;
+    single_client.warm_auto().await;
+    assert_eq!(
+        fake_single.headers.lock().unwrap().len(),
+        before_warm + 1,
+        "stale-snapshot fallback in warm_auto() must still arm the 10s negative-cache backoff"
+    );
+    let (ok_after_stale, _) = run_model_client(&single_client, s_req.clone(), CancellationToken::new()).await;
+    assert_eq!(ok_after_stale.unwrap().message.content, "retry-with-clamped-max-tokens");
+    assert_eq!(
+        single_client.resolved_model_for(Some("sess-local")),
+        Some(("local.gguf".into(), Some(32768)))
+    );
+
+    // Expire again and serve a fresh 200 OK `/models` that overstates 65536 -> learned 32768 ceiling must survive!
+    single_client.expire_auto_snapshot_for_test(Duration::from_secs(120));
+    let (ok_after_fresh, _) = run_model_client(&single_client, s_req, CancellationToken::new()).await;
+    assert_eq!(ok_after_fresh.unwrap().message.content, "fresh-refresh-kept-ceiling");
+    assert_eq!(
+        single_client.resolved_model_for(Some("sess-local")),
+        Some(("local.gguf".into(), Some(32768)))
+    );
+    assert_eq!(
+        single_client.resolved_model_for(Some("other-session")),
+        Some(("local.gguf".into(), Some(32768))),
+        "apply_ceilings_to_snapshot must clamp candidates in newly fetched 200 OK /models snapshots"
+    );
+}
+
+#[tokio::test]
+async fn http_504_context_deadline_fails_over_and_auto_fallback_leg_is_not_skipped_on_static_context() {
+    // 1. Primary returns `HTTP 504: context deadline exceeded` on a 40k-token prompt.
+    // 2. Fallback leg is `model = "auto"` configured with static `context_tokens = 4096` (< 40k),
+    //    whose `/v1/models` actually advertises a 262k model!
+    // Must classify 504 as FailoverEligible (never PermanentRequest context overflow!) and must NOT skip the `auto` fallback leg.
+    let primary_504 = serve(vec![Resp::json(504, r#"{"error":{"message":"context deadline exceeded"}}"#)]).await;
+    let backup_auto = serve(vec![
+        Resp::json(200, r#"{"data":[{"id":"qwen-262k","context_length":262144}]}"#),
+        Resp::sse(&[&text_chunk("rescued-after-504"), STOP, DONE]),
+    ])
+    .await;
+
+    let chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "primary".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&primary_504.url, Some("sk-1".into()), "fixed-m")
+                .with_retry_policy(no_retry()),
+        },
+        FallbackLeg {
+            name: "auto-backup".into(),
+            context_tokens: 4096, // intentionally tiny static default
+            is_local: false,
+            client: OpenAiClient::new(&backup_auto.url, Some("sk-2".into()), "auto")
+                .with_retry_policy(no_retry()),
+        },
+    ]);
+
+    let mut large_req = request();
+    large_req.session_key = Some("sess-504".into());
+    large_req.messages.push(Message::user("z".repeat(40_000)));
+    let (out, _) = run_model_client(&chain, large_req, CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "rescued-after-504");
+    assert_eq!(
+        chain.resolved_model_for(Some("sess-504")),
+        Some(("qwen-262k".into(), Some(262144)))
+    );
+}
+
+#[tokio::test]
+async fn warm_auto_negative_cache_and_non_final_candidate_timeout_slicing() {
+    // 1. `warm_auto()` caches failures for 10s so back-to-back `warm_auto()` calls do not stampede or block repeatedly.
+    let failing_models = serve(vec![
+        Resp::json(503, r#"{"error":{"message":"down"}}"#),
+        Resp::json(503, r#"{"error":{"message":"down"}}"#),
+    ])
+    .await;
+    let warm_client = OpenAiClient::new(&failing_models.url, None, "auto");
+    warm_client.warm_auto().await;
+    warm_client.warm_auto().await;
+    assert_eq!(
+        failing_models.headers.lock().unwrap().len(),
+        1,
+        "second warm_auto() within 10s negative-cache window must not re-fetch /models"
+    );
+
+    // 2. With a 4s `first_token_timeout` and 2 healthy candidates, hung candidate A is sliced to ~2s (`remaining / 2`)
+    // instead of consuming all 4s, leaving time for candidate B to answer within the 4s call deadline!
+    let two_models = r#"{
+        "data": [
+            {"id": "cand-a", "shardio": {"availability_state": "available", "class": "reasoning", "supports_tools": true}},
+            {"id": "cand-b", "shardio": {"availability_state": "available", "class": "mid", "supports_tools": true}}
+        ]
+    }"#;
+    let hung_a_then_fast_b = serve(vec![
+        Resp::json(200, two_models),
+        // Cand A hangs after headers before sending any first token
+        Resp {
+            status: 200,
+            content_type: "text/event-stream",
+            headers: vec![],
+            steps: vec![Step::Hang],
+            drop_before_headers: false,
+        },
+        // Refresh GET /v1/models after Cand A times out at ~2s
+        Resp::json(200, two_models),
+        // Cand B answers immediately within the remaining ~2s!
+        Resp::sse(&[&text_chunk("cand-b-within-budget"), STOP, DONE]),
+    ])
+    .await;
+
+    let sliced_client = OpenAiClient::new(&hung_a_then_fast_b.url, None, "auto")
+        .with_retry_policy(no_retry())
+        .with_first_token_timeout(Duration::from_secs(4));
+    let started = Instant::now();
+    let (out, _) = run_model_client(&sliced_client, request(), CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "cand-b-within-budget");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "candidate A must be sliced at ~2s so candidate B finishes inside the 4s call deadline"
+    );
+}

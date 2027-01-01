@@ -701,3 +701,95 @@ async fn endpoint_fallbacks_enforce_cross_origin_consent_strict_keys_and_keep_ac
     m_dep.remove_endpoint("pri-dep").await.unwrap();
     m_dep.remove_endpoint("fb-target").await.unwrap();
 }
+
+#[tokio::test]
+async fn auto_model_endpoint_updates_manager_active_and_list_dynamically() {
+    let models_json = r#"{
+        "data": [
+            {"id": "muse-glimmer-1.5-30b", "context_length": 131072, "shardio": {"availability_state": "temporarily_unavailable", "class": "reasoning", "supports_tools": true}},
+            {"id": "bge-m3", "context_length": 8192, "shardio": {"availability_state": "available", "class": "embed", "supports_tools": false}},
+            {"id": "qwen4-35b-a3b", "context_length": 32768, "shardio": {"availability_state": "available", "class": "reasoning", "supports_tools": true}},
+            {"id": "gemma4-26b-a4b", "context_length": 65536, "shardio": {"availability_state": "available", "class": "mid", "supports_tools": true}}
+        ]
+    }"#;
+
+    let fake = serve(vec![
+        // 1. switch("shardio") -> check -> GET /v1/models
+        Resp::json(200, models_json),
+        // 2. switch("shardio") -> check -> POST /v1/chat/completions (calls `ping`)
+        calls_the_tool(),
+        // 3. chat() turn: gemma4-26b-a4b (preferred) fails 503 (+ 1 fast retry) -> refreshes /v1/models -> fails over to qwen4-35b-a3b!
+        Resp::json(503, r#"{"error":{"message":"gemma4 worker draining"}}"#),
+        Resp::json(503, r#"{"error":{"message":"gemma4 worker draining"}}"#),
+        Resp::json(200, models_json),
+        calls_the_tool(),
+    ])
+    .await;
+
+    let mut w = world(DEAD, DEAD);
+    w.ks.set_deployments(&[(FAST, "stopped", 0, 32768)]);
+    w.config.model.endpoints = vec![EndpointEntry {
+        name: "shardio".into(),
+        base_url: fake.url.clone(),
+        model: "auto".into(),
+        context_tokens: 16384,
+        prefer_models: vec!["gemma4-26b-a4b".into()],
+        ..Default::default()
+    }];
+
+    let m = w.manager().await;
+    // Before switching (`shardio` not yet active/resolved), `list()` shows `(auto)` and configured fallback context.
+    let before_list = m.list().await.unwrap();
+    let before_row = before_list.iter().find(|r| r.name == "shardio").unwrap();
+    assert!(before_row.description.ends_with("(auto)"), "{before_row:?}");
+    assert_eq!(before_row.context_tokens, Some(16384));
+
+    // Switching runs `check`, discovers `gemma4-26b-a4b` (65536) via `prefer_models`, and immediately returns resolved ActiveModel!
+    let (switched, _) = switch(&m, "shardio").await;
+    let active = switched.unwrap();
+    assert_eq!(active.recipe, "shardio");
+    assert_eq!(active.model, "gemma4-26b-a4b");
+    assert_eq!(active.context_tokens, 65536);
+
+    let active_now = m.active().await.unwrap();
+    assert_eq!(active_now.model, "gemma4-26b-a4b");
+    assert_eq!(active_now.context_tokens, 65536);
+
+    let after_list = m.list().await.unwrap();
+    let after_row = after_list.iter().find(|r| r.name == "shardio").unwrap();
+    assert!(
+        after_row.description.contains("(auto -> gemma4-26b-a4b)"),
+        "{after_row:?}"
+    );
+    assert_eq!(after_row.context_tokens, Some(65536));
+
+    // Now run a chat call where `gemma4-26b-a4b` returns 503 and fails over to `qwen4-35b-a3b` (32768):
+    // `Manager::active()` and `Manager::list()` dynamically reflect the new resolved model and 32768 context window!
+    let client = m.client().await.unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let out = client
+        .chat(
+            omakai_core::ChatRequest {
+                messages: vec![omakai_core::Message::user("hi")],
+                session_key: Some("s1".into()),
+                ..Default::default()
+            },
+            tx,
+            omakai_core::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.message.tool_calls[0].name, "ping");
+
+    let failed_over_active = m.active().await.unwrap();
+    assert_eq!(failed_over_active.model, "qwen4-35b-a3b");
+    assert_eq!(failed_over_active.context_tokens, 32768);
+
+    let failed_over_list = m.list().await.unwrap();
+    let failed_over_row = failed_over_list.iter().find(|r| r.name == "shardio").unwrap();
+    assert!(
+        failed_over_row.description.contains("(auto -> qwen4-35b-a3b)"),
+        "{failed_over_row:?}"
+    );
+    assert_eq!(failed_over_row.context_tokens, Some(32768));
+}

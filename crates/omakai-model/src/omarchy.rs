@@ -255,6 +255,7 @@ impl OmarchyModels {
             key,
             model: served,
             context_tokens,
+            prefer_models: Vec::new(),
             location: "local".into(),
             fallbacks: Vec::new(),
             skipped_fallbacks: Vec::new(),

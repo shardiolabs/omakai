@@ -45,6 +45,7 @@ impl KeystoneRecipes {
             key: self.config.keystone.api_key_file.clone().map_or(KeySource::None, KeySource::File),
             model: recipe.name.clone(),
             context_tokens,
+            prefer_models: Vec::new(),
             location: "local".into(),
             fallbacks: Vec::new(),
             skipped_fallbacks: Vec::new(),
