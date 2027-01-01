@@ -5,7 +5,7 @@
 
 use crate::multipart::Form;
 use crate::{
-    Channel, ChannelError, Inbound, MenuAction, MenuItem, Preview, ProgressUpdate, default_secret_message,
+    Channel, ChannelError, Inbound, MenuAction, MenuItem, Preview, ProgressUpdate, ReplyQuote, default_secret_message,
     format_text_menu, markdown, read_bounded, store, voice,
 };
 use async_trait::async_trait;
@@ -296,7 +296,7 @@ impl Telegram {
             .filter(|&id| id > 0)
     }
 
-    fn trusted_reply_context(&self, msg: &TgMessage) -> Option<String> {
+    fn trusted_reply_context(&self, msg: &TgMessage) -> Option<ReplyQuote> {
         if msg.external_reply.is_some() {
             return None;
         }
@@ -322,13 +322,8 @@ impl Telegram {
         if !trusted_sender {
             return None;
         }
-        let raw = reply
-            .text
-            .as_deref()
-            .or(reply.caption.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        sanitize_reply_context(raw)
+        let raw = reply.text.as_deref().or(reply.caption.as_deref())?;
+        ReplyQuote::new(raw, user.is_bot)
     }
 
     async fn answer_callback(&self, callback_id: &str) {
@@ -616,29 +611,6 @@ struct Update {
     update_id: i64,
     message: Option<TgMessage>,
     callback_query: Option<TgCallback>,
-}
-
-const MAX_REPLY_CONTEXT_CHARS: usize = 1200;
-
-fn sanitize_reply_context(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let capped = match trimmed.char_indices().nth(MAX_REPLY_CONTEXT_CHARS) {
-        Some((idx, _)) => format!("{}…", trimmed[..idx].trim_end()),
-        None => trimmed.to_string(),
-    };
-    let mut clean = capped.replace("[Replying to earlier message:", "(Replying to earlier message:");
-    while clean.contains("\n]\n") {
-        clean = clean.replace("\n]\n", "\n ]\n");
-    }
-    if clean == "]" {
-        clean = " ]".to_string();
-    } else if let Some(prefix) = clean.strip_suffix("\n]") {
-        clean = format!("{prefix}\n ]");
-    }
-    Some(clean)
 }
 
 #[derive(Deserialize)]

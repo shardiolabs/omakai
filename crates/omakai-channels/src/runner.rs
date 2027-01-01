@@ -2,8 +2,8 @@
 //! a turn runs the loop keeps listening, because the next message may be the answer to an
 //! approval or a request to stop.
 
-use crate::{AfterTurn, Channel, ChannelError, Host, Inbound, MenuAction, MenuItem, ProgressUpdate};
-use omakai_core::CancellationToken;
+use crate::{AfterTurn, Channel, ChannelError, Host, Inbound, MenuAction, MenuItem, ProgressUpdate, ReplyQuote};
+use omakai_core::{CancellationToken, format_prompt_with_reply};
 use omakai_proto::{Approval, ApprovalMode, Asking, AudioInput, Decision, Event, ImageInput, PromptParams, Reply};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -97,7 +97,7 @@ struct QueuedItem {
     images: Vec<ImageInput>,
     audio: Vec<AudioInput>,
     tainted: bool,
-    reply_context: Option<String>,
+    reply_context: Option<ReplyQuote>,
 }
 
 impl QueuedItem {
@@ -116,7 +116,7 @@ impl QueuedItem {
         images: Vec<ImageInput>,
         audio: Vec<AudioInput>,
         tainted: bool,
-        reply_context: Option<String>,
+        reply_context: Option<ReplyQuote>,
     ) -> Self {
         Self {
             text: text.into(),
@@ -1021,12 +1021,12 @@ impl Runner {
             } else if let Some(sid) = running.session.clone() {
                 // A plain message while busy goes into the running turn. One the turn does
                 // not take runs as the next prompt.
-                let prompt_text = attach_reply_context(text, reply_context.as_deref());
+                let prompt_text = format_prompt_with_reply(text, reply_context.as_ref());
                 if !self.host.steer(&self.name, &sid, &prompt_text) && self.has_room(conv.fallback_prompts.len()).await {
                     conv.fallback_prompts.push(prompt_text);
                 }
             } else if self.has_room(running.pending_steers.len()).await {
-                running.pending_steers.push(attach_reply_context(text, reply_context.as_deref()));
+                running.pending_steers.push(format_prompt_with_reply(text, reply_context.as_ref()));
             }
             return;
         }
@@ -1124,7 +1124,7 @@ impl Runner {
 
         // If the person sent several short messages back to back before the turn began,
         // combine consecutive plain messages so the model sees the full thought at once.
-        let mut combined = attach_reply_context(text, reply_context.as_deref());
+        let mut combined = format_prompt_with_reply(text, reply_context.as_ref());
         let mut combined_images = images;
         let mut combined_audio = audio;
         let mut combined_voice = is_voice;
@@ -1155,7 +1155,7 @@ impl Runner {
             } else {
                 next_text.to_string()
             };
-            let next_prompt = attach_reply_context(&next_formatted, next.reply_context.as_deref());
+            let next_prompt = format_prompt_with_reply(&next_formatted, next.reply_context.as_ref());
             if !next_prompt.is_empty() {
                 if !combined.is_empty() {
                     combined.push('\n');
@@ -1801,7 +1801,7 @@ impl Runner {
                 Box::pin(self.on_message(Inbound::text(next.text), turn, conv, inbox, notes)).await;
             } else {
                 // Combine consecutive plain prompts queued behind a command (e.g. after `/new`).
-                let mut combined = attach_reply_context(&next.text, next.reply_context.as_deref());
+                let mut combined = format_prompt_with_reply(&next.text, next.reply_context.as_ref());
                 let mut combined_images = next.images;
                 let mut combined_audio = next.audio;
                 let mut combined_voice = next.tainted;
@@ -1816,7 +1816,7 @@ impl Runner {
                         break;
                     }
                     if let Some(more) = conv.queued_commands.pop_front() {
-                        let more_prompt = attach_reply_context(&more.text, more.reply_context.as_deref());
+                        let more_prompt = format_prompt_with_reply(&more.text, more.reply_context.as_ref());
                         if !more_prompt.is_empty() {
                             if !combined.is_empty() {
                                 combined.push('\n');
@@ -2130,17 +2130,6 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
     }
     out.retain(|p| !p.is_empty());
     out
-}
-
-fn attach_reply_context(text: &str, reply_context: Option<&str>) -> String {
-    let Some(ctx) = reply_context.map(str::trim).filter(|c| !c.is_empty()) else {
-        return text.to_string();
-    };
-    if text.is_empty() {
-        format!("[Replying to earlier message:\n{ctx}\n]")
-    } else {
-        format!("[Replying to earlier message:\n{ctx}\n]\n\n{text}")
-    }
 }
 
 fn is_control_word(word: &str) -> bool {

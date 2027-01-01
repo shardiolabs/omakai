@@ -638,10 +638,22 @@ impl Agent {
         }
 
         let tools_bytes = serde_json::to_string(&session.tools).map(|s| s.len()).unwrap_or(0);
+        let stripped_user_prompt = omakai_core::strip_reply_quotes(text);
+        let judge_user_prompt = if !stripped_user_prompt.is_empty() {
+            stripped_user_prompt.as_str()
+        } else if has_images && has_audio {
+            "Inspect the attached image and listen carefully to the audio, then respond."
+        } else if has_images {
+            omakai_core::image::DEFAULT_IMAGE_PROMPT
+        } else if has_audio {
+            omakai_core::audio::DEFAULT_AUDIO_PROMPT
+        } else {
+            ""
+        };
         let turn = Turn {
             session: &session.id,
-            // The decision model is shown what the person asked, never a task the model wrote.
-            user_prompt: sub.as_ref().map_or(text, |sub| sub.parent_prompt.as_str()),
+            // The decision model is shown what the person asked, never quoted or model-written text.
+            user_prompt: sub.as_ref().map_or(judge_user_prompt, |sub| sub.parent_prompt.as_str()),
             cwd: params
                 .cwd
                 .as_deref()
@@ -666,11 +678,12 @@ impl Agent {
         {
             self.mark_tainted(&turn);
         }
-        // Images, native audio clips, or transcribed voice notes arriving from an external chat
-        // channel may contain untrusted prompt-injection content, so mark the session tainted
-        // before the model reads or listens to them.
-        if matches!(origin, Origin::Channel(_))
-            && (has_images || has_audio || text.contains(omakai_core::voice::VOICE_PREFIX))
+        // Bot-authored reply quotes (`UNTRUSTED_REPLY_HEADER`) and external channel media/voice
+        // inputs may carry untrusted prompt-injection content, so taint the session before the
+        // model reads or listens to them.
+        if omakai_core::has_untrusted_reply_quote(text)
+            || (matches!(origin, Origin::Channel(_))
+                && (has_images || has_audio || text.contains(omakai_core::voice::VOICE_PREFIX)))
         {
             self.mark_tainted(&turn);
         }
@@ -1121,7 +1134,9 @@ impl Agent {
                     }
                 };
                 if let Some(text) = steered {
-                    if matches!(origin, Origin::Channel(_)) && text.contains(omakai_core::voice::VOICE_PREFIX) {
+                    if omakai_core::has_untrusted_reply_quote(&text)
+                        || (matches!(origin, Origin::Channel(_)) && text.contains(omakai_core::voice::VOICE_PREFIX))
+                    {
                         self.mark_tainted(&turn);
                     }
                     let msg = Message::user(text.clone());
@@ -1182,7 +1197,9 @@ impl Agent {
                 && !cancel.is_cancelled()
                 && let Some(text) = self.waiting_steers(&session.id, turn_id)
             {
-                if matches!(origin, Origin::Channel(_)) && text.contains(omakai_core::voice::VOICE_PREFIX) {
+                if omakai_core::has_untrusted_reply_quote(&text)
+                    || (matches!(origin, Origin::Channel(_)) && text.contains(omakai_core::voice::VOICE_PREFIX))
+                {
                     self.mark_tainted(&turn);
                 }
                 let msg = Message::user(text.clone());

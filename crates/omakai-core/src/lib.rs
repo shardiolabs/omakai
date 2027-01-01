@@ -6,6 +6,7 @@ pub mod config;
 pub mod image;
 pub mod message;
 pub mod model;
+pub mod reply;
 pub mod skill;
 pub mod tool;
 pub mod voice;
@@ -15,6 +16,10 @@ pub use message::{AudioPart, ImagePart, Message, Role, ToolCall, ToolSpec};
 pub use model::{Agreement, ChatOutcome, ChatRequest, ModelClient, ModelEvent, ModelManager, SwitchProgress, Usage};
 pub use omakai_proto as proto;
 pub use omakai_proto::paths;
+pub use reply::{
+    HUMAN_REPLY_HEADER, MAX_REPLY_QUOTE_CHARS, ReplyQuote, UNTRUSTED_REPLY_HEADER, format_prompt_with_reply,
+    format_reply_quote, has_untrusted_reply_quote, sanitize_reply_quote_text, strip_reply_quotes,
+};
 pub use skill::{SkillMeta, SkillSource};
 pub use tool::{
     ApprovalJudge, Approver, JudgeRequest, JudgeVerdict, Risk, RiskDecision, SecretOutcome, SecretRequester, Tool,

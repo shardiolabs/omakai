@@ -34,6 +34,7 @@ pub enum ProgressUpdate {
 
 use async_trait::async_trait;
 use omakai_core::CancellationToken;
+pub use omakai_core::ReplyQuote;
 use omakai_proto::{AudioInput, Decision, Event, ImageInput, PromptParams, Reply, SecretRequest};
 use tokio::sync::mpsc;
 
@@ -55,7 +56,7 @@ pub struct Inbound {
     /// falls through to approvals or chat prompts.
     pub menu_command: Option<String>,
     /// Optional trusted excerpt of an earlier chat message the person replied to.
-    pub reply_context: Option<String>,
+    pub reply_context: Option<ReplyQuote>,
 }
 
 impl Inbound {
@@ -107,7 +108,7 @@ impl Inbound {
         }
     }
 
-    pub fn with_reply_context(mut self, ctx: Option<String>) -> Self {
+    pub fn with_reply_context(mut self, ctx: Option<ReplyQuote>) -> Self {
         self.reply_context = ctx;
         self
     }
