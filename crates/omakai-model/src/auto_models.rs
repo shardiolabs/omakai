@@ -18,19 +18,31 @@ pub const MAX_MODELS_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 16 * 1024;
 /// Cache lifetime for a discovered `/models` snapshot during normal operation.
 pub const AUTO_MODELS_TTL: Duration = Duration::from_secs(60);
+/// Maximum staleness (`1 hour`) within which a cached `/models` snapshot may still be
+/// used as a fallback if refreshing `GET /models` fails with a non-auth error.
+pub const MAX_STALE_MODELS_AGE: Duration = Duration::from_secs(3600);
 /// Minimum interval between mid-failover forced `/models` refreshes so concurrent
 /// callers never stampede a metered endpoint.
 pub const MIN_FORCE_REFRESH_AGE: Duration = Duration::from_secs(2);
+/// Negative-cache backoff applied after `warm_auto()` fails to fetch `/models` so repeated
+/// `client()` lookups do not stall for 5 seconds each while an endpoint is unreachable.
+pub const WARM_FAILURE_COOLDOWN: Duration = Duration::from_secs(10);
 /// Per-candidate cooldown after a pre-first-token failure inside an `"auto"` pool.
 pub const AUTO_CANDIDATE_COOLDOWN: Duration = Duration::from_secs(30);
 /// Maximum distinct model candidates attempted within a single `chat()` call.
 pub const MAX_AUTO_CANDIDATE_ATTEMPTS: usize = 4;
+/// Maximum candidates retained from a single `/models` response.
+pub const MAX_AUTO_CANDIDATES: usize = 512;
+/// Maximum UTF-8 byte length accepted for a discovered model ID.
+pub const MAX_MODEL_ID_BYTES: usize = 256;
 /// Per-fetch ceiling for `GET {base_url}/models` during chat execution.
 pub const MODELS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shorter timeout used by background `ModelClient::warm_auto()`.
 pub const WARM_MODELS_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum session-to-model stickiness entries retained per client.
 pub const MAX_AUTO_STICKY_SESSIONS: usize = 64;
+/// Maximum per-model runtime context ceilings retained from server HTTP 400 errors.
+const MAX_CTX_CEILINGS: usize = 128;
 
 /// One auto-eligible chat/tool model discovered from `GET {base_url}/models`.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,21 +52,36 @@ pub struct AutoCandidate {
     pub image_context_tokens: Option<u32>,
     pub supports_tools: Option<bool>,
     pub supports_vision: Option<bool>,
-    /// `3` = reasoning/large/flagship, `2` = mid/chat/code/general/unknown, `1` = small/mini/nano/flash.
+    /// `4` = reasoning/large/flagship, `3` = mid/chat/code/general/unknown,
+    /// `2` = small/mini/nano/flash, `1` = tiny.
     pub class_rank: u8,
     pub tps_p50: Option<f64>,
 }
 
 impl AutoCandidate {
-    /// Effective context window for a request, choosing `image_context_tokens` on vision turns
-    /// and falling back to `default_context_tokens` when `/models` states no window.
-    pub fn effective_context_tokens(&self, has_images: bool, default_context_tokens: u32) -> u32 {
-        let discovered = if has_images {
+    /// Discovered context window for this request modality (`image_context_tokens` when
+    /// `has_images`, else `context_tokens`), or `None` when `/models` reported no limit.
+    pub fn discovered_context_for(&self, has_images: bool) -> Option<u32> {
+        if has_images {
             self.image_context_tokens.or(self.context_tokens)
         } else {
             self.context_tokens
-        };
-        discovered.unwrap_or(default_context_tokens)
+        }
+    }
+
+    /// Effective context window for a request, choosing `image_context_tokens` on vision turns
+    /// and falling back to `default_context_tokens` when `/models` states no window.
+    pub fn effective_context_tokens(&self, has_images: bool, default_context_tokens: u32) -> u32 {
+        self.discovered_context_for(has_images)
+            .unwrap_or(default_context_tokens)
+    }
+
+    fn apply_ceiling(&mut self, ceiling: u32) {
+        if ceiling == 0 {
+            return;
+        }
+        self.context_tokens = Some(self.context_tokens.map_or(ceiling, |c| c.min(ceiling)));
+        self.image_context_tokens = Some(self.image_context_tokens.map_or(ceiling, |c| c.min(ceiling)));
     }
 }
 
@@ -76,8 +103,10 @@ pub(crate) struct AutoModelsSnapshot {
 pub(crate) struct AutoPoolState {
     pub snapshot: Option<AutoModelsSnapshot>,
     pub last_force_refresh_at: Option<Instant>,
+    pub warm_backoff_until: Option<Instant>,
     pub cooldowns: HashMap<String, Instant>,
-    pub sticky_by_session: VecDeque<(String, String)>,
+    pub ctx_ceilings: HashMap<String, u32>,
+    pub sticky_by_session: VecDeque<(String, String, Option<u32>)>,
     pub last_resolved: Option<(String, Option<u32>)>,
 }
 
@@ -86,13 +115,59 @@ impl AutoPoolState {
         self.cooldowns.retain(|_, until| *until > now);
     }
 
+    pub fn apply_ceilings_to_snapshot(&self, snap: &mut AutoModelsSnapshot) {
+        if self.ctx_ceilings.is_empty() {
+            return;
+        }
+        for cand in &mut snap.candidates {
+            if let Some(&ceil) = self.ctx_ceilings.get(&cand.id) {
+                cand.apply_ceiling(ceil);
+            }
+        }
+    }
+
+    pub fn note_context_ceiling(&mut self, model_id: &str, ceiling: u32) {
+        if ceiling == 0 {
+            return;
+        }
+        if !self.ctx_ceilings.contains_key(model_id)
+            && self.ctx_ceilings.len() >= MAX_CTX_CEILINGS
+            && let Some(evict) = self.ctx_ceilings.keys().next().cloned()
+        {
+            self.ctx_ceilings.remove(&evict);
+        }
+        let effective_ceil = self
+            .ctx_ceilings
+            .entry(model_id.to_string())
+            .and_modify(|prev| *prev = (*prev).min(ceiling))
+            .or_insert(ceiling);
+        let ceil = *effective_ceil;
+        if let Some(snap) = &mut self.snapshot {
+            for cand in &mut snap.candidates {
+                if cand.id == model_id {
+                    cand.apply_ceiling(ceil);
+                }
+            }
+        }
+        if let Some((ref id, ref mut ctx)) = self.last_resolved
+            && id == model_id
+        {
+            *ctx = Some(ctx.map_or(ceil, |c| c.min(ceil)));
+        }
+        for (_, id, ctx) in &mut self.sticky_by_session {
+            if id == model_id {
+                *ctx = Some(ctx.map_or(ceil, |c| c.min(ceil)));
+            }
+        }
+    }
+
     pub fn sticky_for(&self, session_key: Option<&str>, continuing_turn: bool) -> Option<String> {
         if let Some(key) = session_key.map(str::trim).filter(|s| !s.is_empty()) {
             return self
                 .sticky_by_session
                 .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, model_id)| model_id.clone());
+                .find(|(k, _, _)| k == key)
+                .map(|(_, model_id, _)| model_id.clone());
         }
         if continuing_turn {
             return self.last_resolved.as_ref().map(|(id, _)| id.clone());
@@ -100,16 +175,34 @@ impl AutoPoolState {
         None
     }
 
-    pub fn record_success(&mut self, session_key: Option<&str>, cand: &AutoCandidate) {
-        self.cooldowns.remove(&cand.id);
+    pub fn resolved_for(&self, session_key: Option<&str>) -> Option<(String, Option<u32>)> {
+        if let Some(key) = session_key.map(str::trim).filter(|s| !s.is_empty())
+            && let Some((_, model_id, ctx)) = self.sticky_by_session.iter().find(|(k, _, _)| k == key)
+        {
+            return Some((model_id.clone(), *ctx));
+        }
+        self.last_resolved.clone()
+    }
+
+    pub fn record_resolved(&mut self, session_key: Option<&str>, cand: &AutoCandidate, has_images: bool) {
+        let mut resolved_ctx = cand.discovered_context_for(has_images);
+        if let Some(&ceil) = self.ctx_ceilings.get(&cand.id) {
+            resolved_ctx = Some(resolved_ctx.map_or(ceil, |c| c.min(ceil)));
+        }
         if let Some(key) = session_key.map(str::trim).filter(|s| !s.is_empty()) {
-            self.sticky_by_session.retain(|(k, _)| k != key);
+            self.sticky_by_session.retain(|(k, _, _)| k != key);
             if self.sticky_by_session.len() >= MAX_AUTO_STICKY_SESSIONS {
                 self.sticky_by_session.pop_front();
             }
-            self.sticky_by_session.push_back((key.to_string(), cand.id.clone()));
+            self.sticky_by_session
+                .push_back((key.to_string(), cand.id.clone(), resolved_ctx));
         }
-        self.last_resolved = Some((cand.id.clone(), cand.context_tokens));
+        self.last_resolved = Some((cand.id.clone(), resolved_ctx));
+    }
+
+    pub fn record_success(&mut self, session_key: Option<&str>, cand: &AutoCandidate, has_images: bool) {
+        self.cooldowns.remove(&cand.id);
+        self.record_resolved(session_key, cand, has_images);
     }
 
     pub fn sync_warm_resolved(
@@ -124,7 +217,11 @@ impl AutoPoolState {
             && let Some(existing) = snap.candidates.iter().find(|c| c.id == *prev_id)
             && self.cooldowns.get(&existing.id).is_none_or(|&until| now >= until)
         {
-            self.last_resolved = Some((existing.id.clone(), existing.context_tokens));
+            let mut ctx = existing.context_tokens;
+            if let Some(&ceil) = self.ctx_ceilings.get(&existing.id) {
+                ctx = Some(ctx.map_or(ceil, |c| c.min(ceil)));
+            }
+            self.last_resolved = Some((existing.id.clone(), ctx));
             return;
         }
         let ranked = rank_candidates(
@@ -140,7 +237,11 @@ impl AutoPoolState {
         if let Some(top) = ranked.first()
             && self.cooldowns.get(&top.id).is_none_or(|&until| now >= until)
         {
-            self.last_resolved = Some((top.id.clone(), top.context_tokens));
+            let mut ctx = top.context_tokens;
+            if let Some(&ceil) = self.ctx_ceilings.get(&top.id) {
+                ctx = Some(ctx.map_or(ceil, |c| c.min(ceil)));
+            }
+            self.last_resolved = Some((top.id.clone(), ctx));
         } else {
             self.last_resolved = None;
         }
@@ -180,8 +281,16 @@ impl AutoPool {
             .clone()
     }
 
+    pub fn resolved_model_for(&self, session_key: Option<&str>) -> Option<(String, Option<u32>)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .resolved_for(session_key)
+    }
+
     /// Return a cached `/models` snapshot when fresh, or fetch `/models` under `refresh_lock`
-    /// so concurrent callers never stampede the endpoint. Returns `(snapshot, fetched_in_this_call)`.
+    /// so concurrent callers never stampede the endpoint. Falls back to a cached snapshot
+    /// (< 1 hour old) when refreshing `/models` fails with a non-auth transient error.
     pub async fn ensure_snapshot(
         &self,
         force: bool,
@@ -237,9 +346,39 @@ impl AutoPool {
             }
         }
 
-        let snap = fetch_models_bounded(ctx).await?;
+        let mut snap = match fetch_models_bounded(ctx).await {
+            Ok(snap) => snap,
+            Err(AttemptFailure::FailoverEligible {
+                error,
+                auth_rejected: false,
+            }) => {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(stale) = &state.snapshot
+                    && stale.fetched_at.elapsed() < MAX_STALE_MODELS_AGE
+                {
+                    let stale_clone = stale.clone();
+                    if force {
+                        state.last_force_refresh_at = Some(Instant::now());
+                    }
+                    tracing::warn!(
+                        models_url = %ctx.models_url,
+                        age_secs = stale_clone.fetched_at.elapsed().as_secs(),
+                        reason = %format!("{error:#}"),
+                        "refreshing /models failed; falling back to cached /models snapshot"
+                    );
+                    return Ok((stale_clone, false));
+                }
+                return Err(AttemptFailure::FailoverEligible {
+                    error,
+                    auth_rejected: false,
+                });
+            }
+            Err(other) => return Err(other),
+        };
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.apply_ceilings_to_snapshot(&mut snap);
+            state.warm_backoff_until = None;
             if force {
                 state.last_force_refresh_at = Some(snap.fetched_at);
             }
@@ -475,6 +614,7 @@ pub fn parse_auto_candidates(text: &str) -> Option<ParsedAutoModels> {
             _ => continue,
         };
         if id.is_empty()
+            || id.len() > MAX_MODEL_ID_BYTES
             || id.chars().any(char::is_control)
             || is_auto_model(id)
             || !seen.insert(id.to_string())
@@ -583,10 +723,11 @@ pub fn parse_auto_candidates(text: &str) -> Option<ParsedAutoModels> {
 
         // 6. Class & speed tie-breakers.
         let class_rank = match class_or_modality.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            Some("reasoning" | "large" | "flagship") => 3,
-            Some("mid" | "chat" | "code" | "general") => 2,
-            Some("small" | "mini" | "nano" | "flash") => 1,
-            _ => 2,
+            Some("reasoning" | "large" | "flagship") => 4,
+            Some("mid" | "chat" | "code" | "general") => 3,
+            Some("small" | "mini" | "nano" | "flash") => 2,
+            Some("tiny") => 1,
+            _ => 3,
         };
 
         let tps_p50 = shardio
@@ -603,9 +744,58 @@ pub fn parse_auto_candidates(text: &str) -> Option<ParsedAutoModels> {
             class_rank,
             tps_p50,
         });
+        if candidates.len() >= MAX_AUTO_CANDIDATES {
+            break;
+        }
     }
 
     Some(ParsedAutoModels { candidates, raw_count })
+}
+
+/// Parse an explicit maximum context length (supporting comma-grouped integers such as
+/// `32,768`) from an upstream HTTP 400 context-overflow error message.
+pub(crate) fn parse_max_context_from_error(raw: &str) -> Option<u32> {
+    let lower = raw.to_ascii_lowercase();
+    [
+        "maximum context length is",
+        "max context length is",
+        "context length is",
+        "model's context length (",
+        "maximum context size is",
+    ]
+    .iter()
+    .find_map(|prefix| {
+        let (_, after) = lower.split_once(prefix)?;
+        leading_grouped_u32(after)
+    })
+}
+
+fn leading_grouped_u32(s: &str) -> Option<u32> {
+    let trimmed = s.trim_start_matches([' ', '(', ':']);
+    let raw: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ',')
+        .collect();
+    let token = raw.trim_end_matches(',');
+    if token.is_empty() {
+        return None;
+    }
+    if token.bytes().all(|b| b.is_ascii_digit()) {
+        return token.parse::<u32>().ok().filter(|&n| n > 0);
+    }
+    let mut parts = token.split(',');
+    let first = parts.next()?;
+    if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut digits = String::from(first);
+    for group in parts {
+        if group.len() != 3 || !group.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.push_str(group);
+    }
+    digits.parse::<u32>().ok().filter(|&n| n > 0)
 }
 
 pub(crate) fn extract_auto_context_tokens(item: &Value) -> Option<u32> {
@@ -850,7 +1040,7 @@ mod tests {
         assert_eq!(only.image_context_tokens, Some(32768));
         assert_eq!(only.supports_tools, Some(true));
         assert_eq!(only.supports_vision, Some(false));
-        assert_eq!(only.class_rank, 3);
+        assert_eq!(only.class_rank, 4);
         assert_eq!(only.tps_p50, Some(112.5));
     }
 
@@ -858,6 +1048,17 @@ mod tests {
     fn ranking_honors_stickiness_preferences_class_vision_and_context_window() {
         let payload = r#"{
             "data": [
+                {
+                    "id": "qwen3.5-2b-tiny",
+                    "shardio": {
+                        "availability_state": "available",
+                        "class": "tiny",
+                        "supports_tools": true,
+                        "supports_vision": false,
+                        "context_limit": 32768,
+                        "tps_p50": 320.0
+                    }
+                },
                 {
                     "id": "qwen3.5-9b",
                     "shardio": {
@@ -901,7 +1102,7 @@ mod tests {
         let now = Instant::now();
         let no_cooldowns = HashMap::new();
 
-        // 1. Default new-session ranking: reasoning > mid > small.
+        // 1. Default new-session ranking: reasoning (4) > mid (3) > small (2) > tiny (1).
         let default_order: Vec<String> = rank_candidates(
             &parsed.candidates,
             &[],
@@ -917,7 +1118,7 @@ mod tests {
         .collect();
         assert_eq!(
             default_order,
-            vec!["qwen4-35b-a3b", "gemma4-26b-a4b", "qwen3.5-9b"]
+            vec!["qwen4-35b-a3b", "gemma4-26b-a4b", "qwen3.5-9b", "qwen3.5-2b-tiny"]
         );
 
         // 2. `prefer_models` overrides class tie-break on new sessions.
@@ -937,7 +1138,7 @@ mod tests {
         .collect();
         assert_eq!(
             pref_order,
-            vec!["gemma4-26b-a4b", "qwen3.5-9b", "qwen4-35b-a3b"]
+            vec!["gemma4-26b-a4b", "qwen3.5-9b", "qwen4-35b-a3b", "qwen3.5-2b-tiny"]
         );
 
         // 3. Sticky session beats `prefer_models` and class rank to preserve KV prefix cache.
@@ -973,7 +1174,7 @@ mod tests {
         .collect();
         assert_eq!(
             vision_order,
-            vec!["gemma4-26b-a4b", "qwen4-35b-a3b", "qwen3.5-9b"]
+            vec!["gemma4-26b-a4b", "qwen4-35b-a3b", "qwen3.5-9b", "qwen3.5-2b-tiny"]
         );
 
         // 5. Large prompt (`80_000` estimated tokens) prefers models whose `context_tokens >= estimated_tokens`.
@@ -1010,7 +1211,7 @@ mod tests {
         .collect();
         assert_eq!(
             cooled_order,
-            vec!["gemma4-26b-a4b", "qwen3.5-9b", "qwen4-35b-a3b"]
+            vec!["gemma4-26b-a4b", "qwen3.5-9b", "qwen3.5-2b-tiny", "qwen4-35b-a3b"]
         );
     }
 
@@ -1068,5 +1269,22 @@ mod tests {
         assert_eq!(ranked[0].context_tokens, Some(131072));
         assert_eq!(ranked[0].supports_tools, Some(true));
         assert_eq!(ranked[0].supports_vision, Some(true));
+
+        // Oversized model IDs (> 256 bytes) are skipped and candidate lists cap at 512 entries.
+        let overlong_id = "m".repeat(MAX_MODEL_ID_BYTES + 1);
+        let mut many: Vec<Value> = vec![serde_json::json!({"id": overlong_id})];
+        for i in 0..(MAX_AUTO_CANDIDATES + 20) {
+            many.push(serde_json::json!({"id": format!("model-{i:04}")}));
+        }
+        let capped = parse_auto_candidates(&serde_json::json!({"data": many}).to_string()).unwrap();
+        assert_eq!(capped.raw_count, MAX_AUTO_CANDIDATES + 21);
+        assert_eq!(capped.candidates.len(), MAX_AUTO_CANDIDATES);
+        assert_eq!(capped.candidates[0].id, "model-0000");
+
+        // Grouped-comma integer extraction for HTTP 400 context ceilings.
+        assert_eq!(
+            parse_max_context_from_error("This model's maximum context length is 32,768 tokens."),
+            Some(32768)
+        );
     }
 }

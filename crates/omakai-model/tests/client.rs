@@ -2055,3 +2055,183 @@ async fn auto_model_context_overflow_rescues_on_larger_candidate_and_vision_keep
         "PermanentRequest on primary leg must not fail over to 402 fallback"
     );
 }
+
+#[tokio::test]
+async fn auto_model_learns_runtime_context_ceiling_per_session_context_and_stale_snapshot_fallback() {
+    // 1. `/models` overstates `meta.n_ctx_train = 65536`, while `/chat/completions` returns HTTP 400
+    // stating `maximum context length is 32,768 tokens`: `resolved_model` & `resolved_model_for` clamp to 32768
+    // and retain that ceiling even after a fresh `/models` refresh!
+    let overstated_models = r#"{
+        "data": [
+            {"id": "local.gguf", "meta": {"n_ctx_train": 65536}},
+            {"id": "big-cloud", "context_length": 262144}
+        ]
+    }"#;
+    let fake_ceil = serve(vec![
+        Resp::json(200, overstated_models),
+        // Large prompt (> 65536) picks `big-cloud` (262144) for sess-big
+        Resp::sse(&[&text_chunk("big-ok"), STOP, DONE]),
+        // Small prompt with `prefer_models = ["local.gguf"]` picks `local.gguf` (65536) for sess-small
+        Resp::sse(&[&text_chunk("small-ok"), STOP, DONE]),
+    ])
+    .await;
+
+    let per_session_client = OpenAiClient::new(&fake_ceil.url, None, "auto")
+        .with_prefer_models(vec!["local.gguf".into()])
+        .with_retry_policy(no_retry());
+    let mut big_req = request();
+    big_req.session_key = Some("sess-big".into());
+    big_req.messages.push(Message::user("x".repeat(280_000)));
+    let (big_out, _) = run_model_client(&per_session_client, big_req, CancellationToken::new()).await;
+    assert_eq!(big_out.unwrap().message.content, "big-ok");
+    assert_eq!(
+        per_session_client.resolved_model_for(Some("sess-big")),
+        Some(("big-cloud".into(), Some(262144)))
+    );
+
+    let mut small_req = request();
+    small_req.session_key = Some("sess-small".into());
+    let (small_out, _) = run_model_client(&per_session_client, small_req, CancellationToken::new()).await;
+    assert_eq!(small_out.unwrap().message.content, "small-ok");
+    assert_eq!(
+        per_session_client.resolved_model_for(Some("sess-small")),
+        Some(("local.gguf".into(), Some(65536)))
+    );
+    assert_eq!(
+        per_session_client.resolved_model_for(Some("sess-big")),
+        Some(("big-cloud".into(), Some(262144))),
+        "Session A's smaller model must not overwrite Session B's 262k context window"
+    );
+
+    // Single-model overstated `/models` clamps `resolved_model_for` to 32768 on HTTP 400 and keeps 32768 across TTL refresh:
+    let single_overstated = r#"{"data": [{"id": "local.gguf", "meta": {"n_ctx_train": 65536}}]}"#;
+    let fake_single = serve(vec![
+        Resp::json(200, single_overstated),
+        Resp::json(
+            400,
+            r#"{"error":{"message":"This model's maximum context length is 32,768 tokens, and this request is 40,460 tokens (32,268 in the prompt, 8,192 for the completion)."}}"#,
+        ),
+        // Expired snapshot refresh returns 503 -> falls back to stale cached snapshot and still serves!
+        Resp::json(503, r#"{"error":{"message":"catalog temporarily down"}}"#),
+        Resp::sse(&[&text_chunk("retry-with-clamped-max-tokens"), STOP, DONE]),
+    ])
+    .await;
+
+    let single_client = OpenAiClient::new(&fake_single.url, None, "auto").with_retry_policy(no_retry());
+    let mut s_req = request();
+    s_req.session_key = Some("sess-local".into());
+    let err = run_model_client(&single_client, s_req.clone(), CancellationToken::new())
+        .await
+        .0
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("32,768"));
+    assert_eq!(
+        single_client.resolved_model_for(Some("sess-local")),
+        Some(("local.gguf".into(), Some(32768))),
+        "HTTP 400 runtime ceiling must clamp overstated /models 65536 down to 32768"
+    );
+
+    // Expire snapshot past 60s TTL; next call hits 503 on GET /v1/models, falls back to stale cached snapshot, and succeeds!
+    single_client.expire_auto_snapshot_for_test(Duration::from_secs(120));
+    let (ok_after_stale, _) = run_model_client(&single_client, s_req, CancellationToken::new()).await;
+    assert_eq!(ok_after_stale.unwrap().message.content, "retry-with-clamped-max-tokens");
+    assert_eq!(
+        single_client.resolved_model_for(Some("sess-local")),
+        Some(("local.gguf".into(), Some(32768)))
+    );
+}
+
+#[tokio::test]
+async fn http_504_context_deadline_fails_over_and_auto_fallback_leg_is_not_skipped_on_static_context() {
+    // 1. Primary returns `HTTP 504: context deadline exceeded` on a 40k-token prompt.
+    // 2. Fallback leg is `model = "auto"` configured with static `context_tokens = 4096` (< 40k),
+    //    whose `/v1/models` actually advertises a 262k model!
+    // Must classify 504 as FailoverEligible (never PermanentRequest context overflow!) and must NOT skip the `auto` fallback leg.
+    let primary_504 = serve(vec![Resp::json(504, r#"{"error":{"message":"context deadline exceeded"}}"#)]).await;
+    let backup_auto = serve(vec![
+        Resp::json(200, r#"{"data":[{"id":"qwen-262k","context_length":262144}]}"#),
+        Resp::sse(&[&text_chunk("rescued-after-504"), STOP, DONE]),
+    ])
+    .await;
+
+    let chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "primary".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&primary_504.url, Some("sk-1".into()), "fixed-m")
+                .with_retry_policy(no_retry()),
+        },
+        FallbackLeg {
+            name: "auto-backup".into(),
+            context_tokens: 4096, // intentionally tiny static default
+            is_local: false,
+            client: OpenAiClient::new(&backup_auto.url, Some("sk-2".into()), "auto")
+                .with_retry_policy(no_retry()),
+        },
+    ]);
+
+    let mut large_req = request();
+    large_req.session_key = Some("sess-504".into());
+    large_req.messages.push(Message::user("z".repeat(40_000)));
+    let (out, _) = run_model_client(&chain, large_req, CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "rescued-after-504");
+    assert_eq!(
+        chain.resolved_model_for(Some("sess-504")),
+        Some(("qwen-262k".into(), Some(262144)))
+    );
+}
+
+#[tokio::test]
+async fn warm_auto_negative_cache_and_non_final_candidate_timeout_slicing() {
+    // 1. `warm_auto()` caches failures for 10s so back-to-back `warm_auto()` calls do not stampede or block repeatedly.
+    let failing_models = serve(vec![
+        Resp::json(503, r#"{"error":{"message":"down"}}"#),
+        Resp::json(503, r#"{"error":{"message":"down"}}"#),
+    ])
+    .await;
+    let warm_client = OpenAiClient::new(&failing_models.url, None, "auto");
+    warm_client.warm_auto().await;
+    warm_client.warm_auto().await;
+    assert_eq!(
+        failing_models.headers.lock().unwrap().len(),
+        1,
+        "second warm_auto() within 10s negative-cache window must not re-fetch /models"
+    );
+
+    // 2. With a 4s `first_token_timeout` and 2 healthy candidates, hung candidate A is sliced to ~2s (`remaining / 2`)
+    // instead of consuming all 4s, leaving time for candidate B to answer within the 4s call deadline!
+    let two_models = r#"{
+        "data": [
+            {"id": "cand-a", "shardio": {"availability_state": "available", "class": "reasoning", "supports_tools": true}},
+            {"id": "cand-b", "shardio": {"availability_state": "available", "class": "mid", "supports_tools": true}}
+        ]
+    }"#;
+    let hung_a_then_fast_b = serve(vec![
+        Resp::json(200, two_models),
+        // Cand A hangs after headers before sending any first token
+        Resp {
+            status: 200,
+            content_type: "text/event-stream",
+            headers: vec![],
+            steps: vec![Step::Hang],
+            drop_before_headers: false,
+        },
+        // Refresh GET /v1/models after Cand A times out at ~2s
+        Resp::json(200, two_models),
+        // Cand B answers immediately within the remaining ~2s!
+        Resp::sse(&[&text_chunk("cand-b-within-budget"), STOP, DONE]),
+    ])
+    .await;
+
+    let sliced_client = OpenAiClient::new(&hung_a_then_fast_b.url, None, "auto")
+        .with_retry_policy(no_retry())
+        .with_first_token_timeout(Duration::from_secs(4));
+    let started = Instant::now();
+    let (out, _) = run_model_client(&sliced_client, request(), CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "cand-b-within-budget");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "candidate A must be sliced at ~2s so candidate B finishes inside the 4s call deadline"
+    );
+}

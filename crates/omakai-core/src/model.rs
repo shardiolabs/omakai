@@ -81,6 +81,13 @@ pub trait ModelClient: Send + Sync {
     fn resolved_model(&self) -> Option<(String, Option<u32>)> {
         None
     }
+
+    /// Dynamically resolved `(model_id, context_tokens)` for `session_key` when configured
+    /// with `model = "auto"`, isolating per-session model stickiness and context windows.
+    fn resolved_model_for(&self, session_key: Option<&str>) -> Option<(String, Option<u32>)> {
+        let _ = session_key;
+        self.resolved_model()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

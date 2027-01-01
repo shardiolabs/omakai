@@ -8,7 +8,8 @@
 
 use crate::auto_models::{
     AUTO_CANDIDATE_COOLDOWN, AutoCandidate, AutoModelsSnapshot, AutoPool, FetchModelsCtx,
-    MAX_AUTO_CANDIDATE_ATTEMPTS, MODELS_FETCH_TIMEOUT, WARM_MODELS_FETCH_TIMEOUT, rank_candidates,
+    MAX_AUTO_CANDIDATE_ATTEMPTS, MODELS_FETCH_TIMEOUT, WARM_FAILURE_COOLDOWN,
+    WARM_MODELS_FETCH_TIMEOUT, parse_max_context_from_error, rank_candidates,
 };
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
@@ -652,7 +653,8 @@ impl OpenAiClient {
 
         let mut tried: HashSet<String> = HashSet::new();
         let mut min_context_exclusive: Option<u32> = None;
-        let mut last_error: Option<anyhow::Error> = None;
+        let mut last_failover_error: Option<anyhow::Error> = None;
+        let mut last_permanent_overflow: Option<(AutoCandidate, anyhow::Error)> = None;
 
         let pick_candidate = |snap: &AutoModelsSnapshot,
                               tried: &HashSet<String>,
@@ -711,7 +713,7 @@ impl OpenAiClient {
                 picked = pick_candidate(&snap, &tried, true, min_context_exclusive);
             }
 
-            let Some((cand, has_other_healthy)) = picked else {
+            let Some((mut cand, has_other_healthy)) = picked else {
                 break;
             };
             tried.insert(cand.id.clone());
@@ -729,7 +731,7 @@ impl OpenAiClient {
                         return Err(self.timeout_failure(total_timeout, cancel));
                     }
                     if is_non_final {
-                        Some(remaining.min(Duration::from_secs(20).max(remaining / 2)))
+                        Some((remaining / 2).max(Duration::from_secs(2)).min(remaining))
                     } else {
                         Some(remaining)
                     }
@@ -748,7 +750,7 @@ impl OpenAiClient {
             {
                 Ok(outcome) => {
                     let mut st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
-                    st.record_success(session_key, &cand);
+                    st.record_success(session_key, &cand, has_images);
                     return Ok(outcome);
                 }
                 Err(AttemptFailure::Cancelled(err)) => {
@@ -758,12 +760,22 @@ impl OpenAiClient {
                     return Err(AttemptFailure::CommittedStream(err));
                 }
                 Err(AttemptFailure::PermanentRequest(err)) => {
+                    let err_str = format!("{err:#}");
+                    let is_ctx_err = is_context_length_error(&err_str);
+                    if is_ctx_err && let Some(srv_ctx) = parse_max_context_from_error(&err_str) {
+                        cand.context_tokens =
+                            Some(cand.context_tokens.map_or(srv_ctx, |c| c.min(srv_ctx)));
+                        cand.image_context_tokens =
+                            Some(cand.image_context_tokens.map_or(srv_ctx, |c| c.min(srv_ctx)));
+                        let mut st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+                        st.note_context_ceiling(&cand.id, srv_ctx);
+                        if let Some(ref updated) = st.snapshot {
+                            snap = updated.clone();
+                        }
+                    }
                     let cand_eff_ctx =
                         cand.effective_context_tokens(has_images, self.default_context_tokens);
-                    if !request.prime_only
-                        && (attempt_idx + 1 < max_attempts)
-                        && is_context_length_error(&format!("{err:#}"))
-                    {
+                    if !request.prime_only && (attempt_idx + 1 < max_attempts) && is_ctx_err {
                         let now = Instant::now();
                         let has_larger_healthy = {
                             let st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -786,13 +798,13 @@ impl OpenAiClient {
                                 "auto model candidate rejected request for context length; failing over to larger-context candidate"
                             );
                             min_context_exclusive = Some(cand_eff_ctx);
-                            last_error = Some(err);
+                            last_permanent_overflow = Some((cand, err));
                             continue;
                         }
                     }
                     {
                         let mut st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
-                        st.last_resolved = Some((cand.id.clone(), cand.context_tokens));
+                        st.record_resolved(session_key, &cand, has_images);
                     }
                     return Err(AttemptFailure::PermanentRequest(err));
                 }
@@ -814,7 +826,7 @@ impl OpenAiClient {
                         reason = %format!("{error:#}"),
                         "auto model candidate failed before first token; cooling down and trying next candidate"
                     );
-                    last_error = Some(error);
+                    last_failover_error = Some(error);
                     if !refreshed_in_call && !request.prime_only && (attempt_idx + 1 < max_attempts) {
                         match pool.ensure_snapshot(true, &fetch_ctx).await {
                             Ok((fresh_snap, _)) => snap = fresh_snap,
@@ -839,11 +851,16 @@ impl OpenAiClient {
             }
         }
 
-        if let Some(err) = last_error {
+        if let Some(err) = last_failover_error {
             return Err(AttemptFailure::FailoverEligible {
                 error: err,
                 auth_rejected: false,
             });
+        }
+        if let Some((cand, err)) = last_permanent_overflow {
+            let mut st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.record_resolved(session_key, &cand, has_images);
+            return Err(AttemptFailure::PermanentRequest(err));
         }
 
         Err(AttemptFailure::FailoverEligible {
@@ -854,6 +871,17 @@ impl OpenAiClient {
             ),
             auth_rejected: false,
         })
+    }
+
+    /// Test-only hook to simulate TTL expiry on a cached `/models` snapshot without sleeping 60s.
+    #[doc(hidden)]
+    pub fn expire_auto_snapshot_for_test(&self, age: Duration) {
+        if let Some(pool) = &self.auto_pool {
+            let mut state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(snap) = &mut state.snapshot {
+                snap.fetched_at = Instant::now().checked_sub(age).unwrap_or(snap.fetched_at);
+            }
+        }
     }
 }
 
@@ -868,11 +896,15 @@ impl ModelClient for OpenAiClient {
             return;
         };
         {
+            let now = Instant::now();
             let state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(snap) = &state.snapshot
                 && snap.fetched_at.elapsed() < crate::auto_models::AUTO_MODELS_TTL
                 && state.last_resolved.is_some()
             {
+                return;
+            }
+            if state.warm_backoff_until.is_some_and(|until| now < until) {
                 return;
             }
         }
@@ -891,19 +923,32 @@ impl ModelClient for OpenAiClient {
             cancel: &cancel,
             retry_stop: &self.retry_stop,
         };
-        if let Ok((snap, _)) = pool.ensure_snapshot(false, &ctx).await {
-            let mut state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.sync_warm_resolved(
-                &snap,
-                &self.prefer_models,
-                self.default_context_tokens,
-                Instant::now(),
-            );
+        match pool.ensure_snapshot(false, &ctx).await {
+            Ok((snap, _)) => {
+                let mut state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.warm_backoff_until = None;
+                state.sync_warm_resolved(
+                    &snap,
+                    &self.prefer_models,
+                    self.default_context_tokens,
+                    Instant::now(),
+                );
+            }
+            Err(_) => {
+                let mut state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.warm_backoff_until = Some(Instant::now() + WARM_FAILURE_COOLDOWN);
+            }
         }
     }
 
     fn resolved_model(&self) -> Option<(String, Option<u32>)> {
         self.auto_pool.as_ref().and_then(AutoPool::resolved_model)
+    }
+
+    fn resolved_model_for(&self, session_key: Option<&str>) -> Option<(String, Option<u32>)> {
+        self.auto_pool
+            .as_ref()
+            .and_then(|pool| pool.resolved_model_for(session_key))
     }
 }
 
@@ -1248,7 +1293,7 @@ impl FallbackClient {
             .find(|(_, (leg, health))| {
                 health.cooled_until.is_some_and(|until| now < until)
                     && !health.probe_in_flight
-                    && (leg.context_tokens == 0 || leg.context_tokens >= estimated_tokens)
+                    && (leg.client.is_auto() || leg.context_tokens == 0 || leg.context_tokens >= estimated_tokens)
             })?;
         health.probe_in_flight = true;
         Some((idx, LegAttemptGuard { client: self, idx, is_probe: true, settled: false }))
@@ -1271,11 +1316,26 @@ impl FallbackClient {
     }
 
     fn serving_leg_index(&self) -> Option<usize> {
+        self.serving_leg_index_for(None)
+    }
+
+    fn serving_leg_index_for(&self, session_key: Option<&str>) -> Option<usize> {
         if self.legs.is_empty() {
             return None;
         }
         let now = Instant::now();
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(key) = session_key.map(str::trim).filter(|s| !s.is_empty()) {
+            let sticky = state.sticky_for(Some(key));
+            if sticky < self.legs.len()
+                && state
+                    .legs
+                    .get(sticky)
+                    .is_some_and(|h| h.is_available(now) && !h.key_rejected)
+            {
+                return Some(sticky);
+            }
+        }
         let preferred = state.last_served_leg.unwrap_or(0);
         if preferred < self.legs.len()
             && state
@@ -1345,6 +1405,11 @@ impl ModelClient for FallbackClient {
     fn resolved_model(&self) -> Option<(String, Option<u32>)> {
         let idx = self.serving_leg_index()?;
         self.legs.get(idx)?.client.resolved_model()
+    }
+
+    fn resolved_model_for(&self, session_key: Option<&str>) -> Option<(String, Option<u32>)> {
+        let idx = self.serving_leg_index_for(session_key)?;
+        self.legs.get(idx)?.client.resolved_model_for(session_key)
     }
 
     fn health_notice(&self) -> Option<String> {
@@ -1436,19 +1501,14 @@ impl ModelClient for FallbackClient {
                 bail!("the model call was cancelled");
             }
             let leg = &self.legs[idx];
-            let effective_leg_ctx = if leg.client.is_auto() {
-                leg.client.resolved_model().and_then(|(_, ctx)| ctx).unwrap_or(0)
-            } else {
-                leg.context_tokens
-            };
-            if idx > 0 && effective_leg_ctx > 0 && estimated_tokens > effective_leg_ctx {
+            if idx > 0 && !leg.client.is_auto() && leg.context_tokens > 0 && estimated_tokens > leg.context_tokens {
                 tracing::warn!(
                     fallback = %leg.name,
                     estimated_tokens,
-                    fallback_context_tokens = effective_leg_ctx,
+                    fallback_context_tokens = leg.context_tokens,
                     "skipping fallback endpoint whose context_tokens is smaller than the estimated prompt footprint"
                 );
-                skipped_context.push(format!("{} ({} tokens < ~{estimated_tokens})", leg.name, effective_leg_ctx));
+                skipped_context.push(format!("{} ({} tokens < ~{estimated_tokens})", leg.name, leg.context_tokens));
                 continue;
             }
             let Some(guard) = self.try_acquire_leg(idx, Instant::now()) else {
@@ -1882,10 +1942,25 @@ fn is_transient_status(status: reqwest::StatusCode) -> bool {
 
 fn is_context_length_error(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
-    lower.contains("context")
-        && ["exceed", "too long", "too large", "maximum context", "context length", "context size"]
-            .iter()
-            .any(|needle| lower.contains(needle))
+    if lower.contains("context deadline") || lower.contains("context cancel") {
+        return false;
+    }
+    (lower.contains("context")
+        && [
+            "context_length_exceeded",
+            "maximum context",
+            "max context",
+            "context length",
+            "context size",
+            "context window",
+            "context limit",
+            "exceeds the available context",
+            "exceeds context",
+            "too many tokens",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle)))
+        || (lower.contains("prompt") && (lower.contains("too long") || lower.contains("too large")))
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
