@@ -648,6 +648,7 @@ impl Channel for WhatsApp {
                                 tainted: false,
                                 approval_reply: Some((approval_id, decision)),
                                 menu_command: None,
+                                reply_context: None,
                             }));
                         }
                     } else {

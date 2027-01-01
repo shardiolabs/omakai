@@ -5,7 +5,7 @@
 
 use crate::multipart::Form;
 use crate::{
-    Channel, ChannelError, Inbound, MenuAction, MenuItem, Preview, ProgressUpdate, default_secret_message,
+    Channel, ChannelError, Inbound, MenuAction, MenuItem, Preview, ProgressUpdate, ReplyQuote, default_secret_message,
     format_text_menu, markdown, read_bounded, store, voice,
 };
 use async_trait::async_trait;
@@ -287,6 +287,43 @@ impl Telegram {
             return false;
         }
         true
+    }
+
+    fn bot_user_id(&self) -> Option<i64> {
+        self.token
+            .split_once(':')
+            .and_then(|(id, _)| id.parse::<i64>().ok())
+            .filter(|&id| id > 0)
+    }
+
+    fn trusted_reply_context(&self, msg: &TgMessage) -> Option<ReplyQuote> {
+        if msg.external_reply.is_some() {
+            return None;
+        }
+        let reply = msg.reply_to_message.as_deref()?;
+        if reply.forward_origin.is_some()
+            || reply.forward_date.is_some()
+            || reply.via_bot.is_some()
+            || reply.sender_chat.is_some()
+        {
+            return None;
+        }
+        if let Some(rc) = &reply.chat
+            && rc.id != msg.chat.id
+        {
+            return None;
+        }
+        let user = reply.from.as_ref()?;
+        let trusted_sender = if user.is_bot {
+            self.bot_user_id() == Some(user.id)
+        } else {
+            self.authorized(msg.chat.id, Some(user.id))
+        };
+        if !trusted_sender {
+            return None;
+        }
+        let raw = reply.text.as_deref().or(reply.caption.as_deref())?;
+        ReplyQuote::new(raw, user.is_bot)
     }
 
     async fn answer_callback(&self, callback_id: &str) {
@@ -591,6 +628,27 @@ struct TgMessage {
     voice: Option<TgAudio>,
     #[serde(default)]
     audio: Option<TgAudio>,
+    #[serde(default)]
+    reply_to_message: Option<Box<TgReplyMessage>>,
+    #[serde(default)]
+    external_reply: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct TgReplyMessage {
+    chat: Option<TgChat>,
+    from: Option<TgUser>,
+    text: Option<String>,
+    #[serde(default)]
+    caption: Option<String>,
+    #[serde(default)]
+    forward_origin: Option<serde_json::Value>,
+    #[serde(default)]
+    forward_date: Option<i64>,
+    #[serde(default)]
+    via_bot: Option<serde_json::Value>,
+    #[serde(default)]
+    sender_chat: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -625,6 +683,8 @@ struct TgChat {
 #[derive(Deserialize)]
 struct TgUser {
     id: i64,
+    #[serde(default)]
+    is_bot: bool,
 }
 
 #[async_trait]
@@ -678,12 +738,13 @@ impl Channel for Telegram {
                     tracing::debug!(chat_id = msg.chat.id, "ignoring Telegram message from unauthorized chat");
                     continue;
                 }
+                let reply_ctx = self.trusted_reply_context(&msg);
                 if let Some(text) = msg.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-                    inbound.push(Inbound::text(text));
+                    inbound.push(Inbound::text(text).with_reply_context(reply_ctx));
                 } else if let Some(file_id) = pick_telegram_image_id(&msg) {
                     let caption = msg.caption.map(|c| c.trim().to_string()).unwrap_or_default();
                     match self.download_image(&file_id).await {
-                        Ok(image) => inbound.push(Inbound::with_images(caption, vec![image])),
+                        Ok(image) => inbound.push(Inbound::with_images(caption, vec![image]).with_reply_context(reply_ctx)),
                         Err(why) => {
                             tracing::warn!(chat_id = msg.chat.id, "could not download Telegram image: {why}");
                             let _ = self
@@ -698,7 +759,7 @@ impl Channel for Telegram {
                         } else {
                             let caption = msg.caption.as_deref().map(str::trim).unwrap_or_default().to_string();
                             match self.download_audio(&audio.file_id).await {
-                                Ok(clip) => inbound.push(Inbound::with_audio(caption, vec![clip])),
+                                Ok(clip) => inbound.push(Inbound::with_audio(caption, vec![clip]).with_reply_context(reply_ctx)),
                                 Err(why) => {
                                     tracing::warn!(chat_id = msg.chat.id, "could not download Telegram audio: {why}");
                                     let _ = self
@@ -710,7 +771,10 @@ impl Channel for Telegram {
                     } else {
                         match self.fetch_voice(&audio).await {
                             Ok((bytes, ext)) => match voice::transcribe_bytes(self.transcriber.as_deref(), &bytes, ext).await {
-                                Ok(transcript) => inbound.push(Inbound::voice(voice::format_voice_inbound(&transcript, msg.caption.as_deref()))),
+                                Ok(transcript) => inbound.push(
+                                    Inbound::voice(voice::format_voice_inbound(&transcript, msg.caption.as_deref()))
+                                        .with_reply_context(reply_ctx),
+                                ),
                                 Err(why) => {
                                     let _ = self.send(&why).await;
                                 }
@@ -739,6 +803,7 @@ impl Channel for Telegram {
                         tainted: false,
                         approval_reply: Some(parsed),
                         menu_command: None,
+                        reply_context: None,
                     });
                 } else if let Some(cmd) = cb.data.as_deref().and_then(parse_menu_callback) {
                     inbound.push(Inbound {
@@ -748,6 +813,7 @@ impl Channel for Telegram {
                         tainted: false,
                         approval_reply: None,
                         menu_command: Some(cmd),
+                        reply_context: None,
                     });
                 }
             }

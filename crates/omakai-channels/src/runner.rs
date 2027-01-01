@@ -2,8 +2,8 @@
 //! a turn runs the loop keeps listening, because the next message may be the answer to an
 //! approval or a request to stop.
 
-use crate::{AfterTurn, Channel, ChannelError, Host, Inbound, MenuAction, MenuItem, ProgressUpdate};
-use omakai_core::CancellationToken;
+use crate::{AfterTurn, Channel, ChannelError, Host, Inbound, MenuAction, MenuItem, ProgressUpdate, ReplyQuote};
+use omakai_core::{CancellationToken, format_prompt_with_reply};
 use omakai_proto::{Approval, ApprovalMode, Asking, AudioInput, Decision, Event, ImageInput, PromptParams, Reply};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -97,15 +97,34 @@ struct QueuedItem {
     images: Vec<ImageInput>,
     audio: Vec<AudioInput>,
     tainted: bool,
+    reply_context: Option<ReplyQuote>,
 }
 
 impl QueuedItem {
     fn text(text: impl Into<String>) -> Self {
-        Self { text: text.into(), images: Vec::new(), audio: Vec::new(), tainted: false }
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+            audio: Vec::new(),
+            tainted: false,
+            reply_context: None,
+        }
     }
 
-    fn from_parts(text: impl Into<String>, images: Vec<ImageInput>, audio: Vec<AudioInput>, tainted: bool) -> Self {
-        Self { text: text.into(), images, audio, tainted }
+    fn from_parts(
+        text: impl Into<String>,
+        images: Vec<ImageInput>,
+        audio: Vec<AudioInput>,
+        tainted: bool,
+        reply_context: Option<ReplyQuote>,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            images,
+            audio,
+            tainted,
+            reply_context,
+        }
     }
 }
 
@@ -884,6 +903,7 @@ impl Runner {
             return;
         }
         let raw_text = message.text.trim();
+        let reply_context = message.reply_context;
         let images = message.images;
         let audio = message.audio;
         if raw_text.is_empty() && images.is_empty() && audio.is_empty() {
@@ -986,7 +1006,7 @@ impl Runner {
                 // The turn was told to stop and has not ended yet. It takes nothing more,
                 // and its queues are cleared when it ends: this is kept for after that.
                 if self.has_room(conv.after_stop.len()).await {
-                    conv.after_stop.push_back(QueuedItem::from_parts(text, images, audio, is_voice));
+                    conv.after_stop.push_back(QueuedItem::from_parts(text, images, audio, is_voice, reply_context));
                 }
             } else if !has_media && is_answer_word(word) {
                 // No question is waiting, so this answers nothing, and a bare yes or no
@@ -996,16 +1016,17 @@ impl Runner {
                 // Media messages and slash commands wait in FIFO order for the active turn
                 // to finish, along with any plain message sent behind them.
                 if self.has_room(conv.queued_commands.len()).await {
-                    conv.queued_commands.push_back(QueuedItem::from_parts(text, images, audio, is_voice));
+                    conv.queued_commands.push_back(QueuedItem::from_parts(text, images, audio, is_voice, reply_context));
                 }
             } else if let Some(sid) = running.session.clone() {
                 // A plain message while busy goes into the running turn. One the turn does
                 // not take runs as the next prompt.
-                if !self.host.steer(&self.name, &sid, text) && self.has_room(conv.fallback_prompts.len()).await {
-                    conv.fallback_prompts.push(text.to_string());
+                let prompt_text = format_prompt_with_reply(text, reply_context.as_ref());
+                if !self.host.steer(&self.name, &sid, &prompt_text) && self.has_room(conv.fallback_prompts.len()).await {
+                    conv.fallback_prompts.push(prompt_text);
                 }
             } else if self.has_room(running.pending_steers.len()).await {
-                running.pending_steers.push(text.to_string());
+                running.pending_steers.push(format_prompt_with_reply(text, reply_context.as_ref()));
             }
             return;
         }
@@ -1103,7 +1124,7 @@ impl Runner {
 
         // If the person sent several short messages back to back before the turn began,
         // combine consecutive plain messages so the model sees the full thought at once.
-        let mut combined = text.to_string();
+        let mut combined = format_prompt_with_reply(text, reply_context.as_ref());
         let mut combined_images = images;
         let mut combined_audio = audio;
         let mut combined_voice = is_voice;
@@ -1129,15 +1150,17 @@ impl Runner {
                 deferred_control = Some(next);
                 break;
             }
-            if !next_text.is_empty() {
+            let next_formatted = if next.tainted && !next_text.contains(omakai_core::voice::VOICE_PREFIX) {
+                omakai_core::voice::format_voice_inbound(next_text, None)
+            } else {
+                next_text.to_string()
+            };
+            let next_prompt = format_prompt_with_reply(&next_formatted, next.reply_context.as_ref());
+            if !next_prompt.is_empty() {
                 if !combined.is_empty() {
                     combined.push('\n');
                 }
-                if next.tainted && !next_text.contains(omakai_core::voice::VOICE_PREFIX) {
-                    combined.push_str(&omakai_core::voice::format_voice_inbound(next_text, None));
-                } else {
-                    combined.push_str(next_text);
-                }
+                combined.push_str(&next_prompt);
             }
             combined_voice |= next.tainted || omakai_core::voice::strip_voice_prefix(next_text).is_some();
             combined_images.extend(next.images);
@@ -1742,7 +1765,7 @@ impl Runner {
                     conv.fallback_prompts = returned;
                     if !conv.fallback_prompts.is_empty() {
                         let follow_up = std::mem::take(&mut conv.fallback_prompts).join("\n");
-                        let has_voice = omakai_core::voice::strip_voice_prefix(&follow_up).is_some();
+                        let has_voice = follow_up.contains(omakai_core::voice::VOICE_PREFIX);
                         self.start_turn(&follow_up, Vec::new(), Vec::new(), has_voice, turn, conv, notes);
                     } else {
                         self.drain_queued_commands(turn, conv, inbox, notes).await;
@@ -1778,7 +1801,7 @@ impl Runner {
                 Box::pin(self.on_message(Inbound::text(next.text), turn, conv, inbox, notes)).await;
             } else {
                 // Combine consecutive plain prompts queued behind a command (e.g. after `/new`).
-                let mut combined = next.text;
+                let mut combined = format_prompt_with_reply(&next.text, next.reply_context.as_ref());
                 let mut combined_images = next.images;
                 let mut combined_audio = next.audio;
                 let mut combined_voice = next.tainted;
@@ -1793,11 +1816,12 @@ impl Runner {
                         break;
                     }
                     if let Some(more) = conv.queued_commands.pop_front() {
-                        if !more.text.is_empty() {
+                        let more_prompt = format_prompt_with_reply(&more.text, more.reply_context.as_ref());
+                        if !more_prompt.is_empty() {
                             if !combined.is_empty() {
                                 combined.push('\n');
                             }
-                            combined.push_str(&more.text);
+                            combined.push_str(&more_prompt);
                         }
                         combined_voice |= more.tainted;
                         combined_images.extend(more.images);

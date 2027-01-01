@@ -304,9 +304,10 @@ struct ReadOnlySegment {
 
 /// Return `true` only when `command` is proven to consist exclusively of simple commands matching
 /// `[approvals] read_only_shell_prefixes` (or stdin-only output filters `head`, `tail`, `wc`,
-/// `grep`, `jq` on a piped stage with zero file arguments), with no variable/command/process
-/// substitutions, no unquoted globs or tilde expansions, no subshells or control-flow blocks,
-/// no inline environment overrides, and no file redirections outside `2>&1`/`1>&2` and `/dev/null`.
+/// `grep`, `jq`, `sort`, `uniq`, `cut`, `tr` on a piped stage with zero file arguments), with no
+/// variable/command/process substitutions, no unquoted globs or tilde expansions, no subshells or
+/// control-flow blocks, no inline environment overrides, and no file redirections outside
+/// `2>&1`/`1>&2` and `/dev/null`.
 ///
 /// Always fails closed (`false`, keeping `Risk::Ask`) when `prefixes` is empty, when any deny,
 /// root, `always_ask`, or `never_auto` rule matches, or when any syntax construct is ambiguous.
@@ -911,6 +912,8 @@ fn is_pure_pipe_filter(words: &[String]) -> bool {
                             | "--sort-keys"
                             | "--exit-status"
                             | "--monochrome-output"
+                            | "--color-output"
+                            | "--tab"
                             | "--ascii-output"
                             | "--join-output"
                             | "--raw-input"
@@ -930,7 +933,7 @@ fn is_pure_pipe_filter(words: &[String]) -> bool {
                     if arg.starts_with("--") {
                         return false;
                     }
-                    if !arg[1..].chars().all(|c| "rcSeMjaRsn".contains(c)) {
+                    if !arg[1..].chars().all(|c| "rcSeMjaRsnC".contains(c)) {
                         return false;
                     }
                     i += 1;
@@ -943,6 +946,319 @@ fn is_pure_pipe_filter(words: &[String]) -> bool {
                 i += 1;
             }
             positionals <= 1
+        }
+        "sort" => {
+            let mut i = 1usize;
+            while i < words.len() {
+                let arg = words[i].as_str();
+                if arg == "--" {
+                    return i + 1 == words.len();
+                }
+                if !arg.starts_with('-') || arg.len() <= 1 {
+                    return false;
+                }
+                if matches!(
+                    arg,
+                    "--ignore-leading-blanks"
+                        | "--dictionary-order"
+                        | "--ignore-case"
+                        | "--general-numeric-sort"
+                        | "--human-numeric-sort"
+                        | "--ignore-nonprinting"
+                        | "--month-sort"
+                        | "--numeric-sort"
+                        | "--random-sort"
+                        | "--reverse"
+                        | "--stable"
+                        | "--unique"
+                        | "--version-sort"
+                        | "--zero-terminated"
+                ) {
+                    i += 1;
+                    continue;
+                }
+                if let Some(val) = arg
+                    .strip_prefix("--key=")
+                    .or_else(|| arg.strip_prefix("--field-separator="))
+                {
+                    if val.is_empty() {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if matches!(arg, "--key" | "--field-separator") {
+                    let Some(val) = words.get(i + 1) else {
+                        return false;
+                    };
+                    if val.is_empty() {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with("--") {
+                    return false;
+                }
+                let cluster = &arg[1..];
+                for (idx, ch) in cluster.char_indices() {
+                    if "bdfghiMnRrsuVz".contains(ch) {
+                        continue;
+                    } else if matches!(ch, 'k' | 't') {
+                        let tail = &cluster[idx + ch.len_utf8()..];
+                        let val = if !tail.is_empty() {
+                            tail
+                        } else {
+                            let Some(next) = words.get(i + 1) else {
+                                return false;
+                            };
+                            i += 1;
+                            next.as_str()
+                        };
+                        if val.is_empty() {
+                            return false;
+                        }
+                        break;
+                    } else {
+                        return false;
+                    }
+                }
+                i += 1;
+            }
+            true
+        }
+        "uniq" => {
+            let mut i = 1usize;
+            while i < words.len() {
+                let arg = words[i].as_str();
+                if arg == "--" {
+                    return i + 1 == words.len();
+                }
+                if !arg.starts_with('-') || arg.len() <= 1 {
+                    return false;
+                }
+                if matches!(
+                    arg,
+                    "--count"
+                        | "--repeated"
+                        | "--all-repeated"
+                        | "--all-repeated=none"
+                        | "--all-repeated=prepend"
+                        | "--all-repeated=separate"
+                        | "--ignore-case"
+                        | "--unique"
+                        | "--zero-terminated"
+                ) {
+                    i += 1;
+                    continue;
+                }
+                if let Some(val) = arg
+                    .strip_prefix("--skip-fields=")
+                    .or_else(|| arg.strip_prefix("--skip-chars="))
+                    .or_else(|| arg.strip_prefix("--check-chars="))
+                {
+                    if !is_ro_digits(val) {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if matches!(arg, "--skip-fields" | "--skip-chars" | "--check-chars") {
+                    let Some(val) = words.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ro_digits(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with("--") {
+                    return false;
+                }
+                let cluster = &arg[1..];
+                for (idx, ch) in cluster.char_indices() {
+                    if "cdDiuz".contains(ch) {
+                        continue;
+                    } else if matches!(ch, 'f' | 's' | 'w') {
+                        let tail = &cluster[idx + ch.len_utf8()..];
+                        let digits = if !tail.is_empty() {
+                            tail
+                        } else {
+                            let Some(next) = words.get(i + 1) else {
+                                return false;
+                            };
+                            i += 1;
+                            next.as_str()
+                        };
+                        if !is_ro_digits(digits) {
+                            return false;
+                        }
+                        break;
+                    } else {
+                        return false;
+                    }
+                }
+                i += 1;
+            }
+            true
+        }
+        "cut" => {
+            let is_cut_list = |s: &str| {
+                !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '-'))
+            };
+            let mut i = 1usize;
+            let mut has_selector = false;
+            while i < words.len() {
+                let arg = words[i].as_str();
+                if arg == "--" {
+                    return has_selector && i + 1 == words.len();
+                }
+                if !arg.starts_with('-') || arg.len() <= 1 {
+                    return false;
+                }
+                if matches!(arg, "--only-delimited" | "--zero-terminated" | "--complement") {
+                    i += 1;
+                    continue;
+                }
+                if let Some(val) = arg
+                    .strip_prefix("--bytes=")
+                    .or_else(|| arg.strip_prefix("--characters="))
+                    .or_else(|| arg.strip_prefix("--fields="))
+                {
+                    if !is_cut_list(val) {
+                        return false;
+                    }
+                    has_selector = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(arg, "--bytes" | "--characters" | "--fields") {
+                    let Some(val) = words.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_cut_list(val) {
+                        return false;
+                    }
+                    has_selector = true;
+                    i += 2;
+                    continue;
+                }
+                if let Some(val) = arg.strip_prefix("--delimiter=") {
+                    if val.chars().count() > 4 {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if arg == "--delimiter" {
+                    let Some(val) = words.get(i + 1) else {
+                        return false;
+                    };
+                    if val.chars().count() > 4 {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with("--") {
+                    return false;
+                }
+                let cluster = &arg[1..];
+                for (idx, ch) in cluster.char_indices() {
+                    if matches!(ch, 's' | 'z') {
+                        continue;
+                    } else if matches!(ch, 'b' | 'c' | 'f') {
+                        let tail = &cluster[idx + ch.len_utf8()..];
+                        let val = if !tail.is_empty() {
+                            tail
+                        } else {
+                            let Some(next) = words.get(i + 1) else {
+                                return false;
+                            };
+                            i += 1;
+                            next.as_str()
+                        };
+                        if !is_cut_list(val) {
+                            return false;
+                        }
+                        has_selector = true;
+                        break;
+                    } else if ch == 'd' {
+                        let tail = &cluster[idx + ch.len_utf8()..];
+                        let val = if !tail.is_empty() {
+                            tail
+                        } else {
+                            let Some(next) = words.get(i + 1) else {
+                                return false;
+                            };
+                            i += 1;
+                            next.as_str()
+                        };
+                        if val.chars().count() > 4 {
+                            return false;
+                        }
+                        break;
+                    } else {
+                        return false;
+                    }
+                }
+                i += 1;
+            }
+            has_selector
+        }
+        "tr" => {
+            let mut i = 1usize;
+            let mut end_opts = false;
+            let mut saw_d = false;
+            let mut saw_s = false;
+            let mut positionals = 0usize;
+            while i < words.len() {
+                let arg = words[i].as_str();
+                if !end_opts && arg == "--" {
+                    end_opts = true;
+                    i += 1;
+                    continue;
+                }
+                if !end_opts && arg.starts_with('-') && arg.len() > 1 {
+                    match arg {
+                        "--complement" | "--truncate-set1" => {
+                            i += 1;
+                            continue;
+                        }
+                        "--delete" => {
+                            saw_d = true;
+                            i += 1;
+                            continue;
+                        }
+                        "--squeeze-repeats" => {
+                            saw_s = true;
+                            i += 1;
+                            continue;
+                        }
+                        _ if arg.starts_with("--") => return false,
+                        _ => {
+                            for ch in arg[1..].chars() {
+                                match ch {
+                                    'c' | 'C' | 't' => {}
+                                    'd' => saw_d = true,
+                                    's' => saw_s = true,
+                                    _ => return false,
+                                }
+                            }
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
+                positionals += 1;
+                i += 1;
+            }
+            match (saw_d, saw_s) {
+                (false, false) | (true, true) => positionals == 2,
+                (true, false) => positionals == 1,
+                (false, true) => (1..=2).contains(&positionals),
+            }
         }
         _ => false,
     }
@@ -4178,6 +4494,16 @@ mod tests {
             "shardio-ops episodes 2>/dev/null | wc -l",
             "t3-escalate list && t3-escalate status thread-123",
             "which jq python3",
+            "shardio-ops-responder mesh-view | jq -Cr '.data[] | .status_word' | sort | uniq -c | sort -rn",
+            "shardio-ops-responder mesh-view | jq --color-output --tab '.data'",
+            "shardio-ops-responder episodes | sort -t: -k2,2n --unique --ignore-case",
+            "shardio-ops-responder episodes | sort --key=1,1 --field-separator=,",
+            "shardio-ops-responder episodes | uniq -cdi -f 1 -s2 -w 10",
+            "shardio-ops-responder episodes | uniq --count --skip-fields=1 --skip-chars=2 --check-chars=8",
+            "shardio-ops-responder episodes | cut -d ':' -f 1,3-5 -s",
+            "shardio-ops-responder episodes | cut --delimiter=, --fields=1-2 --complement",
+            "shardio-ops-responder episodes | tr '[:upper:]' '[:lower:]' | tr -s ' ' | tr -d '\\r'",
+            "shardio-ops-responder episodes | tr -ds '[:punct:]' ' ' | tr -- -d _",
         ] {
             assert!(
                 command_matches_read_only_prefixes(allowed, &prefixes),
@@ -4187,6 +4513,35 @@ mod tests {
 
         // Fail closed (`false` -> `Risk::Ask` or `Deny`) on every write, exfiltration, or escape vector.
         for blocked in [
+            // Dangerous or file-touching sort / uniq / cut / tr forms
+            "sort",
+            "uniq",
+            "cut -f1",
+            "tr a b",
+            "shardio-ops-responder episodes | sort -o pwn",
+            "shardio-ops-responder episodes | sort -opwn",
+            "shardio-ops-responder episodes | sort -ropwn",
+            "shardio-ops-responder episodes | sort --output=pwn",
+            "shardio-ops-responder episodes | sort --output pwn",
+            "shardio-ops-responder episodes | sort --compress-program=sh",
+            "shardio-ops-responder episodes | sort --files0-from=/etc/passwd",
+            "shardio-ops-responder episodes | sort -T /tmp",
+            "shardio-ops-responder episodes | sort --temporary-directory=/tmp",
+            "shardio-ops-responder episodes | sort -S 1G",
+            "shardio-ops-responder episodes | sort /etc/passwd",
+            "shardio-ops-responder episodes | sort -- /etc/passwd",
+            "shardio-ops-responder episodes | uniq /etc/passwd",
+            "shardio-ops-responder episodes | uniq /etc/passwd out",
+            "shardio-ops-responder episodes | uniq -- /etc/passwd",
+            "shardio-ops-responder episodes | cut -f1 /etc/passwd",
+            "shardio-ops-responder episodes | cut -f1 -- /etc/passwd",
+            "shardio-ops-responder episodes | cut -s",
+            "shardio-ops-responder episodes | cut -d '12345' -f1",
+            "shardio-ops-responder episodes | tr",
+            "shardio-ops-responder episodes | tr a",
+            "shardio-ops-responder episodes | tr a b c",
+            "shardio-ops-responder episodes | tr -d a b",
+            "shardio-ops-responder episodes | tr -ds a",
             // Unlisted / mutating subcommands
             r#"shardio-ops-responder actions-execute --body '{"action":"node.quarantine"}'"#,
             r#"shardio-ops-responder proposals-create --body '{"action":"node.quarantine"}'"#,
