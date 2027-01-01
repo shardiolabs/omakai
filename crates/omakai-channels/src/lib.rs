@@ -54,23 +54,62 @@ pub struct Inbound {
     /// Set when an inline menu button (e.g. Telegram `/spaces` callback) was tapped; never
     /// falls through to approvals or chat prompts.
     pub menu_command: Option<String>,
+    /// Optional trusted excerpt of an earlier chat message the person replied to.
+    pub reply_context: Option<String>,
 }
 
 impl Inbound {
     pub fn text(text: impl Into<String>) -> Self {
-        Self { text: text.into(), images: Vec::new(), audio: Vec::new(), tainted: false, approval_reply: None, menu_command: None }
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+            audio: Vec::new(),
+            tainted: false,
+            approval_reply: None,
+            menu_command: None,
+            reply_context: None,
+        }
     }
 
     pub fn voice(text: impl Into<String>) -> Self {
-        Self { text: text.into(), images: Vec::new(), audio: Vec::new(), tainted: true, approval_reply: None, menu_command: None }
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+            audio: Vec::new(),
+            tainted: true,
+            approval_reply: None,
+            menu_command: None,
+            reply_context: None,
+        }
     }
 
     pub fn with_images(text: impl Into<String>, images: Vec<ImageInput>) -> Self {
-        Self { text: text.into(), images, audio: Vec::new(), tainted: false, approval_reply: None, menu_command: None }
+        Self {
+            text: text.into(),
+            images,
+            audio: Vec::new(),
+            tainted: false,
+            approval_reply: None,
+            menu_command: None,
+            reply_context: None,
+        }
     }
 
     pub fn with_audio(text: impl Into<String>, audio: Vec<AudioInput>) -> Self {
-        Self { text: text.into(), images: Vec::new(), audio, tainted: false, approval_reply: None, menu_command: None }
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+            audio,
+            tainted: false,
+            approval_reply: None,
+            menu_command: None,
+            reply_context: None,
+        }
+    }
+
+    pub fn with_reply_context(mut self, ctx: Option<String>) -> Self {
+        self.reply_context = ctx;
+        self
     }
 }
 

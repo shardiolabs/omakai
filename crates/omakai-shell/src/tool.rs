@@ -187,16 +187,22 @@ impl ShellTool {
 #[async_trait]
 impl Tool for ShellTool {
     fn spec(&self) -> ToolSpec {
+        let mut description = if self.sudo.enabled && self.sudo.all {
+            self.description.replace(
+                "No sudo. Stops after 60 seconds.",
+                "`sudo` works and needs no password. Stops after 60 seconds, later with sudo.",
+            )
+        } else {
+            self.description.clone()
+        };
+        if !self.read_only_prefixes.is_empty() {
+            description.push_str(
+                " Configured read-only commands piped only through pure filters (single-quoted `jq`, `grep`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`) run without prompting; never pipe read output into `python`/`python3 -c`, `node -e`, `awk`, or `sed`, which require manual user approval.",
+            );
+        }
         ToolSpec {
             name: "shell".into(),
-            description: if self.sudo.enabled && self.sudo.all {
-                self.description.replace(
-                    "No sudo. Stops after 60 seconds.",
-                    "`sudo` works and needs no password. Stops after 60 seconds, later with sudo.",
-                )
-            } else {
-                self.description.clone()
-            },
+            description,
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -343,8 +349,23 @@ mod tests {
     #[test]
     fn generic_shell_description_has_no_omarchy_references() {
         let tool = ShellTool::new(Arc::new(Env::default()), 4000, SandboxConfig::default(), SudoConfig::default());
-        let desc = tool.spec().description.to_lowercase();
-        assert!(!desc.contains("omarchy"), "{desc}");
-        assert!(!desc.contains("hypr"), "{desc}");
+        let desc = tool.spec().description;
+        let low = desc.to_lowercase();
+        assert!(!low.contains("omarchy"), "{low}");
+        assert!(!low.contains("hypr"), "{low}");
+        assert!(
+            !desc.contains("pure filters"),
+            "default shell description without read_only_prefixes must stay unchanged: {desc}"
+        );
+
+        let ro_tool = ShellTool::new(Arc::new(Env::default()), 4000, SandboxConfig::default(), SudoConfig::default())
+            .with_read_only_prefixes(vec!["shardio-ops* episodes".into()]);
+        let ro_desc = ro_tool.spec().description;
+        assert!(
+            ro_desc.ends_with(
+                " Configured read-only commands piped only through pure filters (single-quoted `jq`, `grep`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`) run without prompting; never pipe read output into `python`/`python3 -c`, `node -e`, `awk`, or `sed`, which require manual user approval."
+            ),
+            "{ro_desc}"
+        );
     }
 }
