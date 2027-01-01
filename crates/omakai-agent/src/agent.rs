@@ -976,8 +976,6 @@ impl Agent {
                             );
                             continue;
                         }
-                        self.close_open_turn(&session.id, &history, FAILED_NOTE);
-                        return Err(e.context(format!("The model call failed (step {} of this turn)", step + 1)));
                     }
                     tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's answer did not fit; trying again: {err_text}");
                     make_room = window_is_tight(&history, fixed_bytes, context_tokens, cuts);

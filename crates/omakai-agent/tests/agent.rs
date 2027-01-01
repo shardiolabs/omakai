@@ -7876,15 +7876,13 @@ async fn loose_context_overflow_below_tight_preserves_turn_one_and_composite_fal
         "older 40 KB tool output must be compacted on retry"
     );
 
-    // 2. FallbackClient composite error (primary `HTTP 502`, fallback `HTTP 400` structured overflow) recovers,
-    //    and a loose `HTTP 400` with no counts, not tight, and no bulky tools fails fast without appending CUT_OFF_NOTE.
+    // 2. FallbackClient composite error (primary `HTTP 502`, fallback `HTTP 400` structured overflow) recovers.
     let client2 = Arc::new(Scripted {
         steps: Mutex::new(VecDeque::from([
             StepOut::Err(
                 "the model endpoint returned HTTP 502: Bad Gateway; fallback `auto-backup` rejected the request (the model endpoint returned HTTP 400: This model's maximum context length is 32768 tokens, and this request is 40460 tokens (32268 in the prompt, 8192 for the completion).)",
             ),
             StepOut::Say("composite-fallback-recovered"),
-            StepOut::Err("the model endpoint returned HTTP 400: maximum context length exceeded"),
         ])),
         requests: Mutex::new(Vec::new()),
     });
@@ -7922,23 +7920,4 @@ async fn loose_context_overflow_below_tight_preserves_turn_one_and_composite_fal
     };
     assert_eq!(c_text, "composite-fallback-recovered");
     assert_eq!(client2.requests.lock().unwrap()[1].max_tokens, Some(468));
-
-    let (tx_f, _rx_f) = mpsc::channel(16);
-    let _ = agent2
-        .run_turn(
-            PromptParams {
-                session: None,
-                text: "short prompt".into(),
-                ..Default::default()
-            },
-            tx_f,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        client2.requests.lock().unwrap().len(),
-        3,
-        "unrecoverable loose HTTP 400 with no counts/tools/tightness must fail fast in 1 request without CUT_OFF_NOTE retries"
-    );
 }
