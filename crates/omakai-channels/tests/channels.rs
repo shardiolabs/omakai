@@ -3753,3 +3753,275 @@ async fn mini_app_origins_classify_buttons_by_chat_and_origin_and_browser_comman
     assert_eq!(s.next().await, "Closed the live browser view.");
     s.stop.cancel();
 }
+
+#[tokio::test]
+async fn telegram_runner_streams_silent_progress_card_seals_across_approval_and_finalizes_before_answer() {
+    use omakai_channels::telegram::Telegram;
+
+    struct ProgressHost {
+        answered: Notify,
+    }
+
+    #[async_trait]
+    impl Host for ProgressHost {
+        async fn prompt(
+            &self,
+            _channel: &str,
+            params: PromptParams,
+            events: mpsc::Sender<Event>,
+            _cancel: CancellationToken,
+        ) -> Result<Reply, String> {
+            let session = "tg-s1".to_string();
+            let _ = events.send(Event::Session { session: session.clone() }).await;
+            if params.text == "hi" {
+                let _ = events.send(Event::TextDelta { text: "Hello there!".into() }).await;
+                return Ok(Reply::Turn {
+                    session,
+                    text: "Hello there!".into(),
+                    stopped: StopReason::Done,
+                    refused_calls: 0,
+                    failed_calls: 0,
+                });
+            }
+            let _ = events
+                .send(Event::TextDelta {
+                    text: "I will check logs, clear stale tmp files, and verify disk free space.".into(),
+                })
+                .await;
+            let _ = events
+                .send(Event::ToolStarted {
+                    call_id: "c1".into(),
+                    tool: "shell".into(),
+                    summary: "df -h | head -n 5".into(),
+                    agent: None,
+                })
+                .await;
+            let _ = events
+                .send(Event::ToolFinished {
+                    call_id: "c1".into(),
+                    ok: true,
+                    preview: "SECRET_OUTPUT_PREVIEW_123".into(),
+                    agent: None,
+                })
+                .await;
+            let _ = events
+                .send(Event::ToolStarted {
+                    call_id: "c2".into(),
+                    tool: "shell".into(),
+                    summary: "rm -f /tmp/stale.log".into(),
+                    agent: None,
+                })
+                .await;
+            let _ = events
+                .send(Event::ApprovalRequested {
+                    approval: Approval {
+                        id: "ap-tg-1".into(),
+                        session: session.clone(),
+                        tool: "shell".into(),
+                        summary: "rm -f /tmp/stale.log".into(),
+                        reason: "deletes a file".into(),
+                        always_ask: false,
+                        once_only: true,
+                        site: None,
+                        channel: None,
+                    },
+                })
+                .await;
+            self.answered.notified().await;
+            let _ = events
+                .send(Event::ApprovalResolved {
+                    approval_id: "ap-tg-1".into(),
+                    decision: Decision::Allow,
+                })
+                .await;
+            let _ = events
+                .send(Event::ToolFinished {
+                    call_id: "c2".into(),
+                    ok: true,
+                    preview: "removed".into(),
+                    agent: None,
+                })
+                .await;
+            let _ = events
+                .send(Event::ToolStarted {
+                    call_id: "c3".into(),
+                    tool: "shell".into(),
+                    summary: "gh issue comment 12 --body \"secret body ghp_tok999\"".into(),
+                    agent: None,
+                })
+                .await;
+            let _ = events
+                .send(Event::ToolFinished {
+                    call_id: "c3".into(),
+                    ok: true,
+                    preview: "commented".into(),
+                    agent: None,
+                })
+                .await;
+            Ok(Reply::Turn {
+                session,
+                text: "Freed disk space and posted a summary.".into(),
+                stopped: StopReason::Done,
+                refused_calls: 0,
+                failed_calls: 0,
+            })
+        }
+
+        fn answer(&self, _approval_id: &str, _decision: Decision) -> bool {
+            self.answered.notify_one();
+            true
+        }
+    }
+
+    let queued_updates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![
+        r#"{"ok":true,"result":[{"update_id":1,"message":{"chat":{"id":4242},"from":{"id":4242},"text":"hi"}}]}"#.into(),
+    ]));
+    let updates_srv = queued_updates.clone();
+    let msg_seq = Arc::new(AtomicUsize::new(100));
+    let seq_srv = msg_seq.clone();
+    let api_calls: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let api_srv = api_calls.clone();
+    let api_notify = Arc::new(Notify::new());
+    let notify_srv = api_notify.clone();
+
+    let (base, _) = fake_service_with(move |path, body| {
+        if path.ends_with("/getUpdates") {
+            let payload: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+            if payload.get("offset") == Some(&serde_json::json!(-1)) {
+                return (200, r#"{"ok":true,"result":[]}"#.into());
+            }
+            let mut q = updates_srv.lock().unwrap();
+            if !q.is_empty() {
+                return (200, q.remove(0));
+            }
+            return (200, r#"{"ok":true,"result":[]}"#.into());
+        }
+        if path.ends_with("/sendMessage") || path.ends_with("/editMessageText") {
+            let payload: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+            api_srv.lock().unwrap().push((path.to_string(), payload));
+            notify_srv.notify_waiters();
+            if path.ends_with("/sendMessage") {
+                let id = seq_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                return (200, format!(r#"{{"ok":true,"result":{{"message_id":{id}}}}}"#));
+            }
+        }
+        (200, r#"{"ok":true,"result":true}"#.into())
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tg = Arc::new(Telegram::new("123:abc".into(), 4242, &base, dir.path().join("tg.cursor")));
+    let host = Arc::new(ProgressHost { answered: Notify::new() });
+    let stop = CancellationToken::new();
+    let runner = Runner {
+        name: "tg".into(),
+        channel: tg,
+        host,
+        mode: ApprovalMode::Ask,
+        read_only: false,
+        previews: false,
+        session_file: dir.path().join("tg.session"),
+        new_session_after: Duration::from_secs(3600),
+        live: Arc::new(Mutex::new(Live::default())),
+        max_backoff: Duration::from_millis(20),
+        on_mode: None,
+    };
+    tokio::spawn(runner.run(stop.clone()));
+
+    // 1. Wait for the 0-tool "hi" turn: must send ONLY 1 sendMessage (the answer) and 0 progress messages.
+    for _ in 0..100 {
+        if !api_calls.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::timeout(Duration::from_secs(2), api_notify.notified()).await.unwrap();
+    }
+    {
+        let calls = api_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].0.ends_with("/sendMessage"));
+        assert_eq!(calls[0].1["text"], "Hello there!");
+        assert!(calls[0].1.get("disable_notification").is_none());
+    }
+    api_calls.lock().unwrap().clear();
+
+    // 2. Trigger the multi-step turn with approval mid-turn.
+    queued_updates.lock().unwrap().push(
+        r#"{"ok":true,"result":[{"update_id":2,"message":{"chat":{"id":4242},"from":{"id":4242},"text":"cleanup"}}]}"#
+            .into(),
+    );
+    for _ in 0..100 {
+        let has_approval = api_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, v)| p.ends_with("/sendMessage") && v.get("reply_markup").is_some());
+        if has_approval {
+            break;
+        }
+        tokio::time::timeout(Duration::from_secs(3), api_notify.notified()).await.unwrap();
+    }
+
+    // Answer the approval via callback tap.
+    queued_updates.lock().unwrap().push(
+        r#"{"ok":true,"result":[{"update_id":3,"callback_query":{"id":"cb-9","from":{"id":4242},"message":{"chat":{"id":4242},"message_id":103},"data":"a:ap-tg-1"}}]}"#
+            .into(),
+    );
+    for _ in 0..100 {
+        let has_final = api_calls.lock().unwrap().iter().any(|(p, v)| {
+            p.ends_with("/sendMessage")
+                && v["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Freed disk space and posted a summary."))
+        });
+        if has_final {
+            break;
+        }
+        tokio::time::timeout(Duration::from_secs(3), api_notify.notified()).await.unwrap();
+    }
+    stop.cancel();
+
+    let calls = api_calls.lock().unwrap().clone();
+    // Initial progress sendMessage (silent, msg_id 102) -> sealed editMessageText (102, Waiting for approval)
+    // -> approval sendMessage (103) -> fresh post-approval progress sendMessage (silent, 104)
+    // -> final sealed editMessageText (104, ✓ Done · 3 steps) -> final answer sendMessage (105).
+    assert!(calls[0].0.ends_with("/sendMessage"));
+    assert_eq!(calls[0].1["disable_notification"], true);
+    assert!(calls[0].1.get("parse_mode").is_none(), "progress cards must use plain text without parse_mode");
+    assert!(calls[0].1["text"].as_str().unwrap().contains("Plan: I will check logs"));
+
+    let approval_pos = calls
+        .iter()
+        .position(|(p, v)| p.ends_with("/sendMessage") && v.get("reply_markup").is_some())
+        .expect("approval message sent");
+    let pre_seal = &calls[approval_pos - 1];
+    assert!(pre_seal.0.ends_with("/editMessageText"));
+    assert!(pre_seal.1.get("parse_mode").is_none());
+    let first_progress_id = pre_seal.1["message_id"].as_i64().unwrap();
+    let pre_seal_text = pre_seal.1["text"].as_str().unwrap();
+    assert!(pre_seal_text.starts_with("Waiting for approval · step 2"), "{pre_seal_text}");
+    assert!(pre_seal_text.contains("⏸ Run: rm -f /tmp/stale.log"), "{pre_seal_text}");
+
+    let post_calls = &calls[approval_pos + 1..];
+    let second_open = post_calls
+        .iter()
+        .find(|(p, v)| p.ends_with("/sendMessage") && v.get("disable_notification") == Some(&serde_json::json!(true)))
+        .expect("fresh silent progress message sent after approval");
+    assert!(second_open.1["text"].as_str().unwrap().contains("gh issue comment 12 …"));
+
+    let final_seal = &calls[calls.len() - 2];
+    assert!(final_seal.0.ends_with("/editMessageText"));
+    let second_progress_id = final_seal.1["message_id"].as_i64().unwrap();
+    assert_ne!(first_progress_id, second_progress_id, "post-approval card must use a new message_id");
+    assert!(final_seal.1["text"].as_str().unwrap().starts_with("✓ Done · 3 steps"));
+
+    let final_answer = &calls[calls.len() - 1];
+    assert!(final_answer.0.ends_with("/sendMessage"));
+    assert!(final_answer.1.get("disable_notification").is_none());
+    assert_eq!(final_answer.1["text"], "Freed disk space and posted a summary.");
+
+    for (_, body) in &calls {
+        let s = body.to_string();
+        assert!(!s.contains("SECRET_OUTPUT_PREVIEW_123"), "ToolFinished.preview leaked: {s}");
+        assert!(!s.contains("ghp_tok999"), "secret leaked: {s}");
+    }
+}

@@ -5,8 +5,8 @@
 
 use crate::multipart::Form;
 use crate::{
-    Channel, ChannelError, Inbound, MenuAction, MenuItem, Preview, default_secret_message, format_text_menu, markdown,
-    read_bounded, store, voice,
+    Channel, ChannelError, Inbound, MenuAction, MenuItem, Preview, ProgressUpdate, default_secret_message,
+    format_text_menu, markdown, read_bounded, store, voice,
 };
 use async_trait::async_trait;
 use omakai_proto::{AudioInput, Decision, ImageInput, SecretRequest};
@@ -62,6 +62,8 @@ pub struct Telegram {
     primed: AtomicBool,
     /// Message id of the active browser preview card for the current turn, edited in place.
     preview_msg_id: Mutex<Option<i64>>,
+    /// Message id of the active live turn progress card for the current segment, edited in place.
+    progress_msg_id: Mutex<Option<i64>>,
     /// Optional speech-to-text executable override (for tests; defaults to `superwhisper`).
     transcriber: Option<PathBuf>,
     /// When true (`[voice] native_audio = true`), forward incoming voice/audio clips directly
@@ -113,6 +115,7 @@ impl Telegram {
             offset: Mutex::new(offset),
             primed: AtomicBool::new(primed),
             preview_msg_id: Mutex::new(None),
+            progress_msg_id: Mutex::new(None),
             transcriber: None,
             native_audio: false,
             mini_app_origins: BTreeSet::new(),
@@ -360,6 +363,40 @@ impl Telegram {
         let status = resp.status();
         let body = if status.is_success() { String::new() } else { resp.text().await.unwrap_or_default() };
         Ok((status, body))
+    }
+
+    async fn post_json_bounded(&self, method: &str, payload: &serde_json::Value) -> Result<(StatusCode, String), ChannelError> {
+        const MAX_API_REPLY_BYTES: usize = 64 * 1024;
+        let mut resp = self
+            .http
+            .post(self.url(method))
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| ChannelError::Temporary(format!("cannot reach Telegram: {}", sanitize_err(&e, &self.token))))?;
+        let status = resp.status();
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| ChannelError::Temporary(format!("cannot read Telegram reply: {}", sanitize_err(&e, &self.token))))?
+        {
+            let take = MAX_API_REPLY_BYTES.saturating_sub(buf.len());
+            buf.extend_from_slice(&chunk[..chunk.len().min(take)]);
+            if buf.len() >= MAX_API_REPLY_BYTES {
+                break;
+            }
+        }
+        Ok((status, String::from_utf8_lossy(&buf).into_owned()))
+    }
+
+    fn classify_http_sanitized(&self, status: StatusCode, body: &str) -> ChannelError {
+        let clean = if self.token.is_empty() {
+            body.to_string()
+        } else {
+            body.replace(&self.token, "<redacted>")
+        };
+        Self::classify_http(status, &clean)
     }
 
     fn classify_http(status: StatusCode, body: &str) -> ChannelError {
@@ -785,8 +822,70 @@ impl Channel for Telegram {
         Err(Self::classify_http(status, &body))
     }
 
+    fn supports_progress(&self) -> bool {
+        true
+    }
+
+    async fn send_progress(&self, text: &str, mode: ProgressUpdate) -> Result<(), ChannelError> {
+        let clamped = clamp_progress_chars(text, 3800);
+        let seals = matches!(mode, ProgressUpdate::SealOpen | ProgressUpdate::OpenAndSeal);
+        if clamped.trim().is_empty() {
+            if seals {
+                *self.progress_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            }
+            return Ok(());
+        }
+        let existing_id = {
+            let mut guard = self.progress_msg_id.lock().unwrap_or_else(|p| p.into_inner());
+            if seals { guard.take() } else { *guard }
+        };
+
+        // Plain text (no `parse_mode`), like `send_approval_with_options`, so `*`, `_`, `<id>`,
+        // and `[x](url)` in commands arrive verbatim and never trigger 400 entity fallback retries.
+        if let Some(msg_id) = existing_id {
+            let edit_payload = json!({
+                "chat_id": self.chat_id,
+                "message_id": msg_id,
+                "text": clamped,
+                "link_preview_options": { "is_disabled": true },
+            });
+            let (status, body) = self.post_json_bounded("editMessageText", &edit_payload).await?;
+            if status.is_success() || (status == StatusCode::BAD_REQUEST && is_not_modified_error(&body)) {
+                return Ok(());
+            }
+            if status == StatusCode::BAD_REQUEST && is_missing_edit_target_error(&body) {
+                *self.progress_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                if mode == ProgressUpdate::SealOpen {
+                    return Ok(());
+                }
+            } else {
+                return Err(self.classify_http_sanitized(status, &body));
+            }
+        } else if mode == ProgressUpdate::SealOpen {
+            return Ok(());
+        }
+
+        let send_payload = json!({
+            "chat_id": self.chat_id,
+            "text": clamped,
+            "disable_notification": true,
+            "link_preview_options": { "is_disabled": true },
+        });
+        let (status, body) = self.post_json_bounded("sendMessage", &send_payload).await?;
+        if status.is_success() {
+            if mode == ProgressUpdate::Live
+                && let Some(id) = parse_sent_message_id(&body)
+            {
+                *self.progress_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
+            }
+            return Ok(());
+        }
+        Err(self.classify_http_sanitized(status, &body))
+    }
+
     fn begin_turn(&self) {
         *self.preview_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.progress_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     async fn send_preview(&self, preview: &Preview) -> Result<(), ChannelError> {
@@ -1081,6 +1180,21 @@ fn parse_sent_message_id(body: &str) -> Option<i64> {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|v| v.get("result")?.get("message_id")?.as_i64())
+}
+
+fn clamp_progress_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => text[..idx].trim_end(),
+        None => text,
+    }
+}
+
+fn is_not_modified_error(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("message is not modified")
+}
+
+fn is_missing_edit_target_error(body: &str) -> bool {
+    body.contains("MESSAGE_ID_INVALID") || body.to_ascii_lowercase().contains("message to edit not found")
 }
 
 fn parse_approval_callback(data: &str) -> Option<(String, Decision)> {
@@ -1490,5 +1604,222 @@ mod tests {
         let rendered = safe_btn["text"].as_str().unwrap();
         assert!(!rendered.chars().any(|c| matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')));
         assert!(rendered.ends_with("(evil.example.org)"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn send_progress_posts_plain_text_silently_edits_in_place_and_seals_in_single_request() {
+        use super::{Channel, ProgressUpdate, Telegram};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_srv = calls.clone();
+
+        let srv = tokio::spawn(async move {
+            let mut next_msg_id = 500i64;
+            let mut edit_step = 0usize;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head_end, length) = loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break (0, 0);
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&req[..at]).to_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (at + 4, len);
+                    }
+                };
+                if head_end == 0 {
+                    continue;
+                }
+                while req.len() < head_end + length {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let head = String::from_utf8_lossy(&req[..head_end]);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                let payload: serde_json::Value =
+                    serde_json::from_slice(&req[head_end..head_end + length]).unwrap_or_default();
+                calls_srv.lock().unwrap().push((path.clone(), payload));
+
+                let (status, body) = if path.ends_with("/sendMessage") {
+                    next_msg_id += 1;
+                    (
+                        "200 OK",
+                        serde_json::json!({ "ok": true, "result": { "message_id": next_msg_id } }).to_string(),
+                    )
+                } else if path.ends_with("/editMessageText") {
+                    edit_step += 1;
+                    match edit_step {
+                        // 1st edit: normal 200 OK
+                        1 => ("200 OK", r#"{"ok":true,"result":true}"#.to_string()),
+                        // 2nd edit: Telegram 400 "message is not modified" -> must succeed as Ok(())
+                        2 => (
+                            "400 Bad Request",
+                            r#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}"#
+                                .to_string(),
+                        ),
+                        // 3rd edit: SealOpen -> 200 OK
+                        3 => ("200 OK", r#"{"ok":true,"result":true}"#.to_string()),
+                        // 4th edit (on message 503): message deleted by user -> falls back to sendMessage 504
+                        4 => (
+                            "400 Bad Request",
+                            r#"{"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}"#
+                                .to_string(),
+                        ),
+                        _ => ("200 OK", r#"{"ok":true,"result":true}"#.to_string()),
+                    }
+                } else {
+                    ("404 Not Found", r#"{"ok":false}"#.to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let tg = Telegram::new(
+            "SECRET_TG_TOKEN_99".into(),
+            4242,
+            &format!("http://{addr}"),
+            dir.path().join("tg.cursor"),
+        );
+        assert!(tg.supports_progress());
+
+        // SealOpen when no card is open makes ZERO HTTP requests.
+        tg.send_progress("✓ Done · 1 step (0s)", ProgressUpdate::SealOpen)
+            .await
+            .unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+
+        // 1. Live opening card sends plain-text sendMessage (no parse_mode, raw `*`/`_`/`<id>` preserved),
+        //    disable_notification=true, and captures message_id 501.
+        tg.send_progress(
+            "Working on it · step 1 (0s)\n\n⋯ Run: ls *foo* __init__.py <id>",
+            ProgressUpdate::Live,
+        )
+        .await
+        .unwrap();
+        // 2. Next Live update edits message_id 501 in place as plain text.
+        tg.send_progress(
+            "Working on it · step 2 (3s)\n\n✓ Run: ls *foo* __init__.py <id>\n⋯ Run: free -m",
+            ProgressUpdate::Live,
+        )
+        .await
+        .unwrap();
+        // 3. "message is not modified" on 400 is tolerated as Ok(()).
+        tg.send_progress(
+            "Working on it · step 2 (3s)\n\n✓ Run: ls *foo* __init__.py <id>\n⋯ Run: free -m",
+            ProgressUpdate::Live,
+        )
+        .await
+        .unwrap();
+        // 4. SealOpen finalizes message_id 501 in place and clears progress_msg_id.
+        tg.send_progress("✓ Done · 2 steps (4s)", ProgressUpdate::SealOpen)
+            .await
+            .unwrap();
+        let count_after_seal = calls.lock().unwrap().len();
+        tg.send_progress("✓ Done · 2 steps (4s)", ProgressUpdate::SealOpen)
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), count_after_seal);
+
+        // 5. OpenAndSeal when no card is open sends ONE silent sendMessage (502) and leaves
+        //    progress_msg_id = None (never sendMessage + editMessageText!).
+        tg.send_progress("Waiting for approval · step 1 (0s)\n\n⏸ Run: rm x", ProgressUpdate::OpenAndSeal)
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), count_after_seal + 1);
+
+        // 6. Because OpenAndSeal left progress_msg_id = None, the next Live update sends a brand-new
+        //    message (503); when edit on 503 returns "message to edit not found", it falls back to sendMessage (504).
+        let long_unicode = format!("Working on it · {}", "é".repeat(4100));
+        tg.send_progress(&long_unicode, ProgressUpdate::Live).await.unwrap();
+        tg.send_progress("Recovered after missing message", ProgressUpdate::Live)
+            .await
+            .unwrap();
+
+        // 7. begin_turn() resets progress_msg_id so a new turn opens a fresh message (505).
+        tg.begin_turn();
+        tg.send_progress("New turn step 1", ProgressUpdate::Live).await.unwrap();
+        srv.abort();
+
+        let recorded = calls.lock().unwrap().clone();
+        // Call 0: initial plain-text sendMessage (msg_id -> 501)
+        assert!(recorded[0].0.ends_with("/sendMessage"));
+        assert_eq!(recorded[0].1["chat_id"], 4242);
+        assert_eq!(recorded[0].1["disable_notification"], true);
+        assert!(recorded[0].1.get("parse_mode").is_none());
+        assert_eq!(recorded[0].1["link_preview_options"]["is_disabled"], true);
+        assert_eq!(
+            recorded[0].1["text"],
+            "Working on it · step 1 (0s)\n\n⋯ Run: ls *foo* __init__.py <id>"
+        );
+
+        // Call 1: plain-text editMessageText on 501
+        assert!(recorded[1].0.ends_with("/editMessageText"));
+        assert_eq!(recorded[1].1["message_id"], 501);
+        assert!(recorded[1].1.get("parse_mode").is_none());
+        assert_eq!(recorded[1].1["link_preview_options"]["is_disabled"], true);
+
+        // Call 2: editMessageText on 501 ("message is not modified")
+        assert!(recorded[2].0.ends_with("/editMessageText"));
+        assert_eq!(recorded[2].1["message_id"], 501);
+
+        // Call 3: SealOpen editMessageText on 501
+        assert!(recorded[3].0.ends_with("/editMessageText"));
+        assert_eq!(recorded[3].1["message_id"], 501);
+        assert_eq!(recorded[3].1["text"], "✓ Done · 2 steps (4s)");
+
+        // Call 4: OpenAndSeal unopened -> single silent sendMessage (502), not followed by editMessageText
+        assert!(recorded[4].0.ends_with("/sendMessage"));
+        assert_eq!(recorded[4].1["disable_notification"], true);
+        assert!(recorded[4].1.get("parse_mode").is_none());
+        assert_eq!(recorded[4].1["text"], "Waiting for approval · step 1 (0s)\n\n⏸ Run: rm x");
+
+        // Call 5: post-OpenAndSeal Live -> fresh sendMessage (503) clamped <= 3800 chars
+        assert!(recorded[5].0.ends_with("/sendMessage"));
+        assert_eq!(recorded[5].1["disable_notification"], true);
+        assert!(recorded[5].1["text"].as_str().unwrap().chars().count() <= 3800);
+
+        // Calls 6 & 7: editMessageText on 503 returns "message to edit not found" -> falls back to sendMessage (504)
+        assert!(recorded[6].0.ends_with("/editMessageText"));
+        assert_eq!(recorded[6].1["message_id"], 503);
+        assert!(recorded[7].0.ends_with("/sendMessage"));
+        assert_eq!(recorded[7].1["disable_notification"], true);
+
+        // Call 8: after begin_turn(), sends fresh sendMessage (505) instead of editing 504
+        assert!(recorded[8].0.ends_with("/sendMessage"));
+        assert_eq!(recorded[8].1["text"], "New turn step 1");
+
+        // Error messages never leak the bot token when Telegram is unreachable.
+        let err = tg
+            .send_progress("offline", ProgressUpdate::Live)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("SECRET_TG_TOKEN_99"), "leaked bot token in error: {err}");
     }
 }

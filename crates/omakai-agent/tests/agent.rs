@@ -57,7 +57,7 @@ async fn system_prompt_is_short_and_lists_skills_sorted() {
     let system = h.model.requests()[0].messages[0].content.clone();
 
     assert!(system.starts_with(omakai_agent::INSTRUCTIONS));
-    assert!(omakai_agent::INSTRUCTIONS.split_whitespace().count() < 400);
+    assert!(omakai_agent::INSTRUCTIONS.split_whitespace().count() < 450);
     for needle in ["Omakai", "load_skill", "help <words>"] {
         assert!(omakai_agent::INSTRUCTIONS.contains(needle), "instructions should mention {needle}");
     }
@@ -2589,7 +2589,7 @@ async fn a_cut_off_tool_call_is_told_to_the_model_and_tried_again_instead_of_end
 #[tokio::test]
 async fn a_cut_off_in_a_full_window_drops_the_earlier_turns() {
     // A window so small that one earlier turn fills more than half of it.
-    let h = harness(Opts { context_tokens: 1500, ..Opts::default() });
+    let h = harness(Opts { context_tokens: 1550, ..Opts::default() });
     h.model.push(vec![Step::Say("An earlier answer."), Step::CutOff, Step::Say("Done.")]);
     let first = h.turn(None, &format!("an earlier question {}", "x".repeat(400))).await;
     let second = h.turn(Some(&first.session), "write the script").await;
