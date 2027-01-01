@@ -2223,6 +2223,17 @@ fn take_secret_token(s: &str) -> usize {
     end
 }
 
+fn take_assignment_value(s: &str) -> usize {
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() || matches!(ch, '"' | '\'' | '`') {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    end
+}
+
 const SECRET_PREFIXES: [&str; 27] = [
     "github_pat_",
     "osk_live_",
@@ -2311,27 +2322,48 @@ fn consume_quoted_value(s: &str, quote: char) -> usize {
     cur
 }
 
+fn is_sensitive_header_name(name: &str) -> Option<&str> {
+    let lower = name.to_ascii_lowercase();
+    if lower == "authorization" {
+        return Some("Authorization");
+    }
+    if lower == "x-api-key" {
+        return Some("X-Api-Key");
+    }
+    if lower == "api-key" {
+        return Some("Api-Key");
+    }
+    if lower.ends_with("-authorization")
+        || lower.ends_with("-api-key")
+        || lower == "apikey"
+        || lower.ends_with("-apikey")
+        || lower == "auth-token"
+        || lower.ends_with("-auth-token")
+        || lower == "x-token"
+        || lower == "cookie"
+        || lower == "set-cookie"
+    {
+        return Some(name);
+    }
+    None
+}
+
 fn match_sensitive_header(text: &str, i: usize, out: &mut String) -> Option<usize> {
     let rest = &text[i..];
     let prev = text[..i].chars().next_back();
-    if prev.is_some_and(|c| c.is_ascii_alphanumeric()) {
+    if prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-') {
         return None;
     }
-    let candidates: [(&[u8], &str); 3] = [
-        (b"authorization", "Authorization"),
-        (b"x-api-key", "X-Api-Key"),
-        (b"api-key", "Api-Key"),
-    ];
-    let (raw_name, canonical) = candidates.into_iter().find(|(pat, _)| {
-        if *pat == b"api-key" && prev == Some('-') {
-            return false;
-        }
-        rest.as_bytes()
-            .get(..pat.len())
-            .is_some_and(|b| b.eq_ignore_ascii_case(pat))
-    })?;
+    let name_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        .count();
+    if name_len == 0 {
+        return None;
+    }
+    let canonical = is_sensitive_header_name(&rest[..name_len])?;
 
-    let mut cur = raw_name.len();
+    let mut cur = name_len;
     let mut matching_key_quote: Option<char> = None;
     if let Some(q) = rest[cur..].chars().next().filter(|&c| c == '"' || c == '\'') {
         if prev == Some(q) {
@@ -2421,8 +2453,15 @@ fn is_sensitive_assignment_key(raw_key: &str) -> bool {
     {
         return true;
     }
-    key.split(['_', '-'])
-        .any(|seg| matches!(seg, "password" | "passwd" | "secret" | "token" | "apikey"))
+    let has_delim = key.contains('_') || key.contains('-');
+    let mut last_seg = "";
+    for seg in key.split(['_', '-']) {
+        if matches!(seg, "password" | "passwd" | "secret" | "token" | "apikey") {
+            return true;
+        }
+        last_seg = seg;
+    }
+    has_delim && matches!(last_seg, "pwd" | "pass")
 }
 
 fn match_sensitive_assignment(text: &str, i: usize, out: &mut String) -> Option<usize> {
@@ -2435,30 +2474,57 @@ fn match_sensitive_assignment(text: &str, i: usize, out: &mut String) -> Option<
         .bytes()
         .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
         .count();
-    if key_len == 0
-        || rest.as_bytes().get(key_len) != Some(&b'=')
-        || rest.as_bytes().get(key_len + 1) == Some(&b'=')
-    {
+    if key_len == 0 {
         return None;
     }
     let key = &rest[..key_len];
     if !is_sensitive_assignment_key(key) {
         return None;
     }
-    let val_rest = &rest[key_len + 1..];
-    if let Some(q) = val_rest.chars().next().filter(|&c| c == '"' || c == '\'') {
-        let inner = consume_quoted_value(&val_rest[1..], q);
+    if rest.as_bytes().get(key_len) == Some(&b'=')
+        && rest.as_bytes().get(key_len + 1) != Some(&b'=')
+    {
+        let val_rest = &rest[key_len + 1..];
+        if let Some(q) = val_rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+            let inner = consume_quoted_value(&val_rest[1..], q);
+            out.push_str(key);
+            out.push_str("=<redacted>");
+            return Some(key_len + 1 + 1 + inner);
+        }
+        let val_len = take_assignment_value(val_rest);
+        if val_len == 0 {
+            return None;
+        }
         out.push_str(key);
         out.push_str("=<redacted>");
-        return Some(key_len + 1 + 1 + inner);
+        return Some(key_len + 1 + val_len);
     }
-    let val_len = take_secret_token(val_rest);
-    if val_len == 0 {
-        return None;
+    if key.starts_with("--")
+        && matches!(rest.as_bytes().get(key_len), Some(b' ' | b'\t'))
+    {
+        let mut ws_len = 0;
+        while matches!(rest.as_bytes().get(key_len + ws_len), Some(b' ' | b'\t')) {
+            ws_len += 1;
+        }
+        let val_rest = &rest[key_len + ws_len..];
+        if val_rest.is_empty() || val_rest.starts_with('-') {
+            return None;
+        }
+        if let Some(q) = val_rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+            let inner = consume_quoted_value(&val_rest[1..], q);
+            out.push_str(key);
+            out.push_str(" <redacted>");
+            return Some(key_len + ws_len + 1 + inner);
+        }
+        let val_len = take_assignment_value(val_rest);
+        if val_len == 0 {
+            return None;
+        }
+        out.push_str(key);
+        out.push_str(" <redacted>");
+        return Some(key_len + ws_len + val_len);
     }
-    out.push_str(key);
-    out.push_str("=<redacted>");
-    Some(key_len + 1 + val_len)
+    None
 }
 
 /// Redact credentials, API keys, bearer/auth headers, URI userinfo, Telegram bot URLs,
@@ -2787,6 +2853,24 @@ mod tests {
         assert!(cleaned.contains("--max-tokens=512"), "non-secret numeric flag should stay readable: {cleaned}");
         assert!(cleaned.contains("https://docs.rs/tokio#examples"), "non-secret URL anchor should stay readable: {cleaned}");
         assert!(cleaned.ends_with("Check?"), "{cleaned}");
+
+        // Unquoted assignment values with `@`, `,`, `;`, `)` plus suffix headers (`X-Goog-Api-Key`) and space-separated `--password`.
+        assert_eq!(
+            format_progress_step(
+                "shell",
+                "PGPASSWORD=p@ssw0rd,a;b)c psql --password hunter2 PWD=/t",
+                None
+            ),
+            "Run: PGPASSWORD=<redacted> psql --password <redacted> PWD=/t"
+        );
+        let punct_redacted = sanitize_progress_text(
+            "MYSQL_PWD=m@pw --password=a,SECRET1 PASSWORD=a;SECRET2 PASSWORD=a)SECRET3 X-Goog-Api-Key: GOOG_SEC_4 --max-tokens 512 PWD=/tmp"
+        );
+        for s in ["ssw0rd", "m@pw", "SECRET1", "SECRET2", "SECRET3", "GOOG_SEC_4"] {
+            assert!(!punct_redacted.contains(s), "leaked `{s}` in `{punct_redacted}`");
+        }
+        assert!(punct_redacted.contains("X-Goog-Api-Key: <redacted>"), "{punct_redacted}");
+        assert!(punct_redacted.contains("--max-tokens 512 PWD=/tmp"), "{punct_redacted}");
 
         // Shell: primary command before `|` or newline, `--body` / `--body-file` stripped, whitespace collapsed, <= 72 chars.
         let gh_cmd = "gh   issue   create --repo org/repo --title \"Fix crash\" --body \"sensitive body text ghp_leak\" | jq .url\nrm -rf /tmp/x";
