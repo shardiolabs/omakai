@@ -71,6 +71,16 @@ pub trait ModelClient: Send + Sync {
     fn has_fallbacks(&self) -> bool {
         false
     }
+
+    /// Pre-discover `/models` when configured with `model = "auto"` so the resolved model
+    /// ID and context window are available before prompt construction begins.
+    async fn warm_auto(&self) {}
+
+    /// Dynamically resolved `(model_id, context_tokens)` when configured with
+    /// `model = "auto"`, or `None` for fixed-model clients (or before discovery succeeds).
+    fn resolved_model(&self) -> Option<(String, Option<u32>)> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

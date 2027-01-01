@@ -213,6 +213,12 @@ impl Default for EndpointConfig {
     }
 }
 
+/// True when `model` asks Omakai to discover and select a tool-capable chat model
+/// dynamically from the endpoint's `/models` listing.
+pub fn is_auto_model(model: &str) -> bool {
+    model.trim().eq_ignore_ascii_case("auto")
+}
+
 /// One named OpenAI-compatible endpoint: a `[[model.endpoints]]` entry in config.toml or
 /// an `[[endpoints]]` entry in `endpoints.toml`. The key itself is never stored here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -220,13 +226,16 @@ impl Default for EndpointConfig {
 pub struct EndpointEntry {
     pub name: String,
     pub base_url: String,
-    /// Sent as `model` in chat requests.
+    /// Sent as `model` in chat requests, or `"auto"` for dynamic `/models` discovery.
     pub model: String,
     /// Name of the environment variable holding the key. Empty: none.
     pub api_key_env: String,
     /// File holding the key: the bare key, or JSON with an `api_key` field.
     pub api_key_file: Option<PathBuf>,
     pub context_tokens: u32,
+    /// Optional ordered preference list of concrete model IDs consulted when `model = "auto"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefer_models: Vec<String>,
     /// Ordered sibling endpoint names tried before the first streamed token when this endpoint fails.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallbacks: Vec<String>,
@@ -250,6 +259,7 @@ impl Default for EndpointEntry {
             api_key_env: String::new(),
             api_key_file: None,
             context_tokens: 32768,
+            prefer_models: Vec::new(),
             fallbacks: Vec::new(),
             allow_cross_origin_fallback: false,
             first_token_timeout_secs: None,
@@ -1291,5 +1301,39 @@ model = "c"
             std::fs::write(&p, bad).unwrap();
             assert!(Config::load_from(&p).is_err(), "{bad} must be rejected");
         }
+    }
+
+    #[test]
+    fn auto_model_predicate_and_prefer_models_toml_roundtrip() {
+        assert!(is_auto_model("auto"));
+        assert!(is_auto_model(" AUTO "));
+        assert!(is_auto_model("Auto"));
+        assert!(!is_auto_model(""));
+        assert!(!is_auto_model("auto-gpt"));
+        assert!(!is_auto_model("qwen4-35b-a3b"));
+
+        let default_entry = EndpointEntry {
+            name: "shardio".into(),
+            base_url: "https://api.shardio.ai/v1".into(),
+            model: "auto".into(),
+            ..Default::default()
+        };
+        let encoded_default = toml::to_string(&default_entry).unwrap();
+        assert!(!encoded_default.contains("prefer_models"), "{encoded_default}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "[[model.endpoints]]\nname = \"shardio\"\nbase_url = \"https://api.shardio.ai/v1\"\nmodel = \"auto\"\nprefer_models = [\"qwen4-35b-a3b\", \"gemma4-26b-a4b\"]\n",
+        )
+        .unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.model.endpoints.len(), 1);
+        assert_eq!(c.model.endpoints[0].model, "auto");
+        assert_eq!(
+            c.model.endpoints[0].prefer_models,
+            vec!["qwen4-35b-a3b", "gemma4-26b-a4b"]
+        );
     }
 }

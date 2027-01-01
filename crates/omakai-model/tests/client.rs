@@ -1741,3 +1741,317 @@ async fn cloud_fallback_strips_local_reasoning_effort_and_continues_past_fallbac
     assert!(fb1_json.get("reasoning_effort").is_none(), "cloud fallback 1 must omit reasoning_effort: {fb1_json}");
     assert!(fb2_json.get("reasoning_effort").is_none(), "cloud fallback 2 must omit reasoning_effort: {fb2_json}");
 }
+
+#[tokio::test]
+async fn auto_model_discovers_v1_models_sticks_session_and_caches_within_ttl() {
+    let models_json = r#"{
+        "object": "list",
+        "data": [
+            {
+                "id": "muse-glimmer-1.5-30b",
+                "context_length": 65536,
+                "shardio": {
+                    "availability_state": "temporarily_unavailable",
+                    "class": "reasoning",
+                    "supports_tools": true
+                }
+            },
+            {
+                "id": "bge-m3",
+                "context_length": 8192,
+                "shardio": {
+                    "availability_state": "available",
+                    "class": "embed",
+                    "supports_tools": false
+                }
+            },
+            {
+                "id": "clef-flash",
+                "context_length": 16384,
+                "shardio": {
+                    "availability_state": "available",
+                    "class": "small",
+                    "supports_tools": false
+                }
+            },
+            {
+                "id": "gemma4-26b-a4b",
+                "context_length": 65536,
+                "shardio": {
+                    "availability_state": "available",
+                    "class": "mid",
+                    "supports_tools": true
+                }
+            },
+            {
+                "id": "qwen4-35b-a3b",
+                "context_length": 32768,
+                "shardio": {
+                    "availability_state": "available",
+                    "class": "reasoning",
+                    "supports_tools": true
+                }
+            }
+        ]
+    }"#;
+
+    let fake = serve(vec![
+        Resp::json(200, models_json),
+        Resp::sse(&[&text_chunk("turn-1"), STOP, DONE]),
+        Resp::sse(&[&text_chunk("turn-2"), STOP, DONE]),
+    ])
+    .await;
+
+    let client = OpenAiClient::new(&fake.url, Some("sk-auto".into()), "auto")
+        .with_retry_policy(no_retry());
+    assert_eq!(client.resolved_model(), None);
+
+    let mut req1 = request();
+    req1.session_key = Some("sess-a".into());
+    let (out1, _) = run_model_client(&client, req1, CancellationToken::new()).await;
+    assert_eq!(out1.unwrap().message.content, "turn-1");
+    assert_eq!(
+        client.resolved_model(),
+        Some(("qwen4-35b-a3b".to_string(), Some(32768)))
+    );
+
+    // Second turn with the same session_key reuses the cached snapshot (no extra GET /v1/models)
+    // and keeps sticky session affinity even when `prefer_models` would prefer another model for new sessions.
+    let mut req2 = request();
+    req2.session_key = Some("sess-a".into());
+    let (out2, _) = run_model_client(&client, req2, CancellationToken::new()).await;
+    assert_eq!(out2.unwrap().message.content, "turn-2");
+
+    let heads = fake.headers.lock().unwrap().clone();
+    assert_eq!(heads.len(), 3, "expected 1 GET /models + 2 POST /chat/completions: {heads:?}");
+    assert!(heads[0].starts_with("get /v1/models ") && heads[0].contains("authorization: bearer sk-auto"));
+    assert!(heads[1].starts_with("post /v1/chat/completions ") && heads[1].contains("authorization: bearer sk-auto"));
+    assert!(heads[2].starts_with("post /v1/chat/completions "));
+
+    let reqs = fake.requests.lock().unwrap().clone();
+    let chat1: serde_json::Value = serde_json::from_str(&reqs[1]).unwrap();
+    let chat2: serde_json::Value = serde_json::from_str(&reqs[2]).unwrap();
+    assert_eq!(chat1["model"], "qwen4-35b-a3b");
+    assert_eq!(chat2["model"], "qwen4-35b-a3b");
+}
+
+#[tokio::test]
+async fn auto_model_intra_endpoint_failover_cools_failed_candidate_refreshes_once_and_isolates_effort() {
+    let models_initial = r#"{
+        "data": [
+            {"id": "qwen4-35b-a3b", "context_length": 32768, "shardio": {"availability_state": "available", "class": "reasoning", "supports_tools": true}},
+            {"id": "gemma4-26b-a4b", "context_length": 65536, "shardio": {"availability_state": "available", "class": "mid", "supports_tools": true}}
+        ]
+    }"#;
+    let effort_refusal = r#"{"error":{"message":"unsupported reasoning_effort 'minimal'; supported levels: low, medium, high"}}"#;
+
+    let fake = serve(vec![
+        // 1. Initial GET /v1/models
+        Resp::json(200, models_initial),
+        // 2. Candidate A (qwen4-35b-a3b) refuses `minimal` -> adapts per-model to `low`...
+        Resp::json(400, effort_refusal),
+        // 3. ...then fails with 503 on retry (`allow_retries: false` disables transient 503 retries here, or 1 fast retry)
+        Resp::json(503, r#"{"error":{"message":"no warm workers for qwen4"}}"#),
+        Resp::json(503, r#"{"error":{"message":"no warm workers for qwen4"}}"#),
+        // 4. Mid-failover force-refresh GET /v1/models once!
+        Resp::json(200, models_initial),
+        // 5. Candidate B (gemma4-26b-a4b) receives original `reasoning_effort = "minimal"` (no bleed from A!) and succeeds!
+        Resp::sse(&[&text_chunk("served-by-gemma4"), STOP, DONE]),
+    ])
+    .await;
+
+    let client = OpenAiClient::new(&fake.url, None, "auto").with_retry_policy(fast_retry());
+    let mut req = request();
+    req.session_key = Some("sess-failover".into());
+    req.reasoning_effort = Some("minimal".into());
+
+    let (out, _) = run_model_client(&client, req, CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "served-by-gemma4");
+    assert_eq!(
+        client.resolved_model(),
+        Some(("gemma4-26b-a4b".to_string(), Some(65536)))
+    );
+
+    let heads = fake.headers.lock().unwrap().clone();
+    let get_count = heads.iter().filter(|h| h.starts_with("get /v1/models ")).count();
+    assert_eq!(get_count, 2, "must fetch /v1/models initially and refresh once on 503: {heads:?}");
+
+    let reqs = fake.requests.lock().unwrap().clone();
+    let last_chat: serde_json::Value = serde_json::from_str(reqs.last().unwrap()).unwrap();
+    assert_eq!(last_chat["model"], "gemma4-26b-a4b");
+    assert_eq!(
+        last_chat["reasoning_effort"], "minimal",
+        "nearest_effort adaptation on candidate A must not bleed into candidate B"
+    );
+}
+
+#[tokio::test]
+async fn auto_model_cross_endpoint_fallback_on_empty_pool_or_401_sets_key_rejected() {
+    // 1. Primary "auto" endpoint has 0 "available" models -> seamlessly fails over to `openrouter`.
+    let zero_available = r#"{
+        "data": [
+            {"id": "muse-glimmer-1.5-30b", "shardio": {"availability_state": "temporarily_unavailable", "supports_tools": true}},
+            {"id": "bge-m3", "shardio": {"availability_state": "available", "class": "embed", "supports_tools": false}}
+        ]
+    }"#;
+    let primary_empty = serve(vec![Resp::json(200, zero_available)]).await;
+    let openrouter = serve(vec![Resp::sse(&[&text_chunk("from-openrouter"), STOP, DONE])]).await;
+
+    let chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "shardio".into(),
+            context_tokens: 32768,
+            is_local: false,
+            client: OpenAiClient::new(&primary_empty.url, Some("sk-shardio".into()), "auto")
+                .with_retry_policy(no_retry()),
+        },
+        FallbackLeg {
+            name: "openrouter".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&openrouter.url, Some("sk-or".into()), "qwen/qwen3-coder")
+                .with_retry_policy(no_retry()),
+        },
+    ]);
+
+    let (out, _) = run_model_client(&chain, request(), CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "from-openrouter");
+    assert!(chain.key_rejected_legs().is_empty());
+    assert_eq!(chain.active_fallback_leg().as_deref(), Some("openrouter"));
+    assert_eq!(
+        primary_empty.headers.lock().unwrap().len(),
+        1,
+        "cold primary with 0 available models should fetch /v1/models once and immediately fail over"
+    );
+
+    // 2. Auth failure (HTTP 401) on GET /v1/models sets `key_rejected` health notice on FallbackClient and fails over!
+    let primary_401 = serve(vec![Resp::json(401, r#"{"error":{"message":"invalid bearer token"}}"#)]).await;
+    let openrouter_2 = serve(vec![Resp::sse(&[&text_chunk("from-openrouter-after-401"), STOP, DONE])]).await;
+    let auth_chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "shardio".into(),
+            context_tokens: 32768,
+            is_local: false,
+            client: OpenAiClient::new(&primary_401.url, Some("sk-bad".into()), "auto")
+                .with_retry_policy(no_retry()),
+        },
+        FallbackLeg {
+            name: "openrouter".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&openrouter_2.url, Some("sk-or".into()), "qwen/qwen3-coder")
+                .with_retry_policy(no_retry()),
+        },
+    ]);
+
+    let (out_auth, _) = run_model_client(&auth_chain, request(), CancellationToken::new()).await;
+    assert_eq!(out_auth.unwrap().message.content, "from-openrouter-after-401");
+    assert_eq!(auth_chain.key_rejected_legs(), vec!["shardio".to_string()]);
+    let notice = auth_chain.health_notice().expect("health notice present");
+    assert!(notice.contains("API key rejected on shardio"), "{notice}");
+    assert!(notice.contains("serving via fallback `openrouter`"), "{notice}");
+}
+
+#[tokio::test]
+async fn auto_model_context_overflow_rescues_on_larger_candidate_and_vision_keeps_tier_0_fallback() {
+    // 1. Candidate A (32k) hits context-length HTTP 400 -> fails over to healthy Candidate B (131k) and succeeds.
+    let models_two_windows = r#"{
+        "data": [
+            {"id": "qwen4-35b-a3b", "context_length": 32768, "shardio": {"availability_state": "available", "class": "reasoning", "supports_tools": true}},
+            {"id": "qwen3.5-long", "context_length": 131072, "shardio": {"availability_state": "available", "class": "mid", "supports_tools": true}}
+        ]
+    }"#;
+    let fake_rescue = serve(vec![
+        Resp::json(200, models_two_windows),
+        Resp::json(
+            400,
+            r#"{"error":{"message":"This model's maximum context length is 32768 tokens, and this request is 35000 tokens."}}"#,
+        ),
+        Resp::sse(&[&text_chunk("rescued-by-131k"), STOP, DONE]),
+    ])
+    .await;
+
+    let client_rescue = OpenAiClient::new(&fake_rescue.url, None, "auto").with_retry_policy(no_retry());
+    let (out, _) = run_model_client(&client_rescue, request(), CancellationToken::new()).await;
+    assert_eq!(out.unwrap().message.content, "rescued-by-131k");
+    assert_eq!(
+        client_rescue.resolved_model(),
+        Some(("qwen3.5-long".to_string(), Some(131072)))
+    );
+
+    // 2. When NO larger-context candidate exists, updates `resolved_model()` to the smaller candidate's real window
+    // and returns `PermanentRequest` so `Agent` compacts immediately.
+    let models_only_32k = r#"{
+        "data": [
+            {"id": "qwen4-35b-a3b", "context_length": 32768, "shardio": {"availability_state": "available", "class": "reasoning", "supports_tools": true}}
+        ]
+    }"#;
+    let fake_perm = serve(vec![
+        Resp::json(200, models_only_32k),
+        Resp::json(
+            400,
+            r#"{"error":{"message":"This model's maximum context length is 32768 tokens, and this request is 40460 tokens."}}"#,
+        ),
+    ])
+    .await;
+    let client_perm = OpenAiClient::new(&fake_perm.url, None, "auto").with_retry_policy(no_retry());
+    let err = run_model_client(&client_perm, request(), CancellationToken::new())
+        .await
+        .0
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("maximum context length is 32768"));
+    assert_eq!(
+        client_perm.resolved_model(),
+        Some(("qwen4-35b-a3b".to_string(), Some(32768)))
+    );
+
+    // 3. Vision turn when ONLY `supports_vision: false` models exist tries tier-0 text-only model and
+    // returns HTTP 400 `PermanentRequest` rather than failing over to a 402 fallback leg.
+    let text_only_pool = r#"{
+        "data": [
+            {"id": "qwen4-35b-a3b", "context_length": 32768, "shardio": {"availability_state": "available", "class": "reasoning", "supports_tools": true, "supports_vision": false}}
+        ]
+    }"#;
+    let primary_text_only = serve(vec![
+        Resp::json(200, text_only_pool),
+        Resp::json(400, r#"{"error":{"message":"The model 'qwen4-35b-a3b' does not support image input."}}"#),
+    ])
+    .await;
+    let broken_402_fb = serve(vec![Resp::json(402, r#"{"error":{"message":"insufficient credits"}}"#)]).await;
+    let vision_chain = FallbackClient::new(vec![
+        FallbackLeg {
+            name: "shardio".into(),
+            context_tokens: 32768,
+            is_local: false,
+            client: OpenAiClient::new(&primary_text_only.url, Some("sk-1".into()), "auto")
+                .with_retry_policy(no_retry()),
+        },
+        FallbackLeg {
+            name: "openrouter".into(),
+            context_tokens: 131072,
+            is_local: false,
+            client: OpenAiClient::new(&broken_402_fb.url, Some("sk-2".into()), "vision-fb")
+                .with_retry_policy(no_retry()),
+        },
+    ]);
+    let mut img_req = request();
+    img_req.messages.push(Message::user_with_images(
+        "describe screenshot",
+        vec![omakai_core::ImagePart {
+            mime: "image/png".into(),
+            data_base64: "iVBORw0KGgo=".into(),
+        }],
+    ));
+    let vision_err = run_model_client(&vision_chain, img_req, CancellationToken::new())
+        .await
+        .0
+        .unwrap_err();
+    assert!(
+        format!("{vision_err:#}").contains("does not support image input"),
+        "expected HTTP 400 unsupported-image error from primary tier-0 model, got: {vision_err:#}"
+    );
+    assert!(
+        broken_402_fb.requests.lock().unwrap().is_empty(),
+        "PermanentRequest on primary leg must not fail over to 402 fallback"
+    );
+}

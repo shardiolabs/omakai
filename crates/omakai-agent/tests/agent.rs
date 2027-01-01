@@ -7083,3 +7083,243 @@ async fn read_only_shell_prefixes_run_unprompted_after_taint_while_mutations_sti
     assert_eq!(c3.decided_by, "person_deny");
     assert!(c3.tainted);
 }
+
+#[tokio::test]
+async fn single_turn_bulky_tool_outputs_compact_in_turn_clamp_max_tokens_and_recover_32k_http_400() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::{ActiveModel, PromptParams, RecipeInfo};
+    use omakai_core::{
+        CancellationToken, ChatOutcome, ChatRequest, Message, ModelClient, ModelEvent, ModelManager, RiskDecision,
+        SwitchProgress, SystemProfileSetting, Tool, ToolCall, ToolCtx, ToolOutput, ToolSpec, Usage,
+    };
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+
+    struct BulkyJsonTool;
+
+    #[async_trait]
+    impl Tool for BulkyJsonTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "bulky_fetch".into(),
+                description: "Returns ~42 KB of structured JSON per call.".into(),
+                parameters: json!({"type": "object", "properties": {"step": {"type": "integer"}}}),
+            }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision {
+            RiskDecision::read_only("bulky_fetch")
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            let n = args.get("step").and_then(Value::as_u64).unwrap_or(0);
+            let payload = format!("STEP-{n}-START:{}:STEP-{n}-END", "{\"k\":\"v123456789\"},".repeat(2200));
+            ToolOutput::ok(payload)
+        }
+    }
+
+    struct StrictWindowClient {
+        resolved_ctx: Mutex<Option<u32>>,
+        seen: Mutex<Vec<ChatRequest>>,
+        injected_400: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl ModelClient for StrictWindowClient {
+        fn resolved_model(&self) -> Option<(String, Option<u32>)> {
+            self.resolved_ctx
+                .lock()
+                .unwrap()
+                .map(|ctx| ("qwen4-35b-a3b".into(), Some(ctx)))
+        }
+
+        async fn chat(
+            &self,
+            request: ChatRequest,
+            events: mpsc::Sender<ModelEvent>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<ChatOutcome> {
+            self.seen.lock().unwrap().push(request.clone());
+            let max_toks = request.max_tokens.unwrap_or(0);
+            let wire_bytes: usize = request
+                .messages
+                .iter()
+                .map(|m| m.content.len() + m.tool_calls.iter().map(|c| c.arguments.len() + 48).sum::<usize>())
+                .sum();
+            let tool_results_count = request.messages.iter().filter(|m| m.role == Role::Tool).count();
+
+            // Simulate mid-turn auto failover from a 131k model down to a 32k host at step 3,
+            // plus the exact live Shardio/SGLang HTTP 400 when `32268 + max_tokens > 32768`.
+            if tool_results_count == 2 && !self.injected_400.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                *self.resolved_ctx.lock().unwrap() = Some(32768);
+                anyhow::bail!(
+                    "the model endpoint returned HTTP 400: This model's maximum context length is 32768 tokens, \
+                     and this request is 40460 tokens (32268 in the prompt, 8192 for the completion). \
+                     Shorten the prompt or lower max_tokens."
+                );
+            }
+
+            let active_limit = self.resolved_ctx.lock().unwrap().unwrap_or(131072);
+            // Enforce that prompt estimate + max_tokens fits inside the 32,768-token window once resolved to 32k!
+            let simulated_prompt_toks = (wire_bytes / 4) as u32;
+            if active_limit == 32768 && simulated_prompt_toks.saturating_add(max_toks) > 32768 + 1024 {
+                anyhow::bail!(
+                    "the model endpoint returned HTTP 400: This model's maximum context length is 32768 tokens, \
+                     and this request is {} tokens ({simulated_prompt_toks} in the prompt, {max_toks} for the completion). \
+                     Shorten the prompt or lower max_tokens.",
+                    simulated_prompt_toks + max_toks
+                );
+            }
+
+            if tool_results_count < 8 {
+                let step_num = tool_results_count + 1;
+                let call = ToolCall {
+                    id: format!("call_{step_num}"),
+                    name: "bulky_fetch".into(),
+                    arguments: format!("{{\"step\":{step_num}}}"),
+                };
+                return Ok(ChatOutcome {
+                    message: Message::assistant("", vec![call]),
+                    usage: Usage {
+                        prompt_tokens: simulated_prompt_toks.max(512),
+                        cached_tokens: 0,
+                        completion_tokens: 32,
+                        ttft_ms: Some(10),
+                        total_ms: 20,
+                    },
+                    finish_reason: "tool_calls".into(),
+                });
+            }
+
+            let _ = events.send(ModelEvent::TextDelta("All 8 steps completed.".into())).await;
+            Ok(ChatOutcome {
+                message: Message::assistant("All 8 steps completed.", vec![]),
+                usage: Usage {
+                    prompt_tokens: simulated_prompt_toks,
+                    cached_tokens: 0,
+                    completion_tokens: 12,
+                    ttft_ms: Some(10),
+                    total_ms: 15,
+                },
+                finish_reason: "stop".into(),
+            })
+        }
+    }
+
+    struct DynamicManager {
+        client: Arc<StrictWindowClient>,
+    }
+
+    #[async_trait]
+    impl ModelManager for DynamicManager {
+        async fn list(&self) -> anyhow::Result<Vec<RecipeInfo>> {
+            Ok(vec![])
+        }
+        async fn active(&self) -> Option<ActiveModel> {
+            let ctx = self.client.resolved_ctx.lock().unwrap().unwrap_or(131072);
+            Some(ActiveModel {
+                recipe: "shardio".into(),
+                model: "qwen4-35b-a3b".into(),
+                context_tokens: ctx,
+                location: "cloud".into(),
+            })
+        }
+        async fn client(&self) -> anyhow::Result<Arc<dyn ModelClient>> {
+            Ok(self.client.clone())
+        }
+        async fn use_recipe(&self, _: &str, _: mpsc::Sender<SwitchProgress>) -> anyhow::Result<ActiveModel> {
+            anyhow::bail!("unused")
+        }
+        async fn stop(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn add(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let client = Arc::new(StrictWindowClient {
+        resolved_ctx: Mutex::new(Some(131072)),
+        seen: Mutex::new(Vec::new()),
+        injected_400: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let mut config = Config::default();
+    config.system.profile = SystemProfileSetting::Generic;
+    config.agent.max_steps = 12;
+    config.agent.tool_output_bytes = 48_000;
+    config.agent.max_output_tokens = 8192;
+
+    let agent = Agent::new(AgentDeps {
+        config,
+        store: store.clone(),
+        models: Arc::new(DynamicManager { client: client.clone() }),
+        core_tools: vec![Arc::new(BulkyJsonTool)],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(FakeApprover::default()),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    // Fresh session (equivalent to `/clear`: only 1 turn in history, steps 0..8, ~336 KB of raw tool outputs).
+    let (tx, _rx) = mpsc::channel(128);
+    let Reply::Turn { text, stopped, .. } = agent
+        .run_turn(
+            PromptParams {
+                session: None,
+                text: "gather all 8 bulky JSON pages and summarize".into(),
+                ..Default::default()
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reply::Turn");
+    };
+
+    assert_eq!(stopped, StopReason::Done);
+    assert_eq!(text, "All 8 steps completed.");
+
+    let seen = client.seen.lock().unwrap();
+    // 1. Pre-generation HTTP 400 context-length rejection must NEVER append CUT_OFF_NOTE.
+    for (idx, req) in seen.iter().enumerate() {
+        assert!(
+            !req.messages.iter().any(|m| m.content.contains("Your last answer did not fit and was cut off")),
+            "request {idx} unexpectedly carried CUT_OFF_NOTE on pre-generation HTTP 400 overflow"
+        );
+    }
+    // 2. Retry immediately after `(32268 in the prompt, 8192 for the completion)` clamped `max_tokens` to fit 32768!
+    let retry_req = &seen[3];
+    assert_eq!(
+        retry_req.max_tokens,
+        Some(468),
+        "expected (32768 - 32268 - 32).max(256) == 468 on exact server prompt overflow retry"
+    );
+
+    // 3. Final step (step 8) compacted older bulky `Role::Tool` outputs while keeping step 8's latest tool output whole!
+    let final_req = seen.last().unwrap();
+    let tool_msgs: Vec<&Message> = final_req.messages.iter().filter(|m| m.role == Role::Tool).collect();
+    assert_eq!(tool_msgs.len(), 8);
+    assert!(
+        tool_msgs[0]
+            .content
+            .contains("[earlier tool output truncated to fit context window]"),
+        "older step tool output must be truncated in-turn"
+    );
+    assert!(tool_msgs[0].content.starts_with("STEP-1-START:"));
+    assert!(tool_msgs[0].content.ends_with(":STEP-1-END"));
+    assert!(
+        !tool_msgs[7]
+            .content
+            .contains("[earlier tool output truncated to fit context window]")
+            && tool_msgs[7].content.len() > 40_000,
+        "latest step's tool output must remain completely intact"
+    );
+    assert!(final_req.max_tokens.unwrap() <= 8192 && final_req.max_tokens.unwrap() >= 256);
+}

@@ -185,6 +185,7 @@ impl Endpoints {
         if entry.breaker_failures == Some(0) {
             bail!("breaker_failures must be at least 1.");
         }
+        validate_prefer_models(name, &entry.prefer_models)?;
         let known = self.known();
         if known.iter().any(|k| k.entry.name == name) {
             bail!("An endpoint named {name} already exists. Remove it first with `omakai model endpoint remove {name}`, or pick another name.");
@@ -280,8 +281,27 @@ fn key_source(e: &EndpointEntry) -> KeySource {
     }
 }
 
+fn validate_prefer_models(endpoint_name: &str, prefer_models: &[String]) -> Result<()> {
+    for raw in prefer_models {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("Endpoint `{endpoint_name}` lists an empty model id in `prefer_models`.");
+        }
+        if raw.chars().any(char::is_control) {
+            bail!("Endpoint `{endpoint_name}` has control characters in `prefer_models`.");
+        }
+        if omakai_core::is_auto_model(trimmed) {
+            bail!(
+                "Endpoint `{endpoint_name}` cannot list `auto` inside `prefer_models`; name concrete model IDs instead."
+            );
+        }
+    }
+    Ok(())
+}
+
 fn resolve_fallbacks(primary: &Known, all: &[Known], strict_missing: bool) -> Result<(Vec<FallbackTarget>, Vec<String>)> {
     let entry = &primary.entry;
+    validate_prefer_models(&entry.name, &entry.prefer_models)?;
     if entry.first_token_timeout_secs == Some(0) {
         bail!(
             "Endpoint `{}` sets `first_token_timeout_secs = 0`; use a value of at least 1 second.",
@@ -359,6 +379,7 @@ fn resolve_fallbacks(primary: &Known, all: &[Known], strict_missing: bool) -> Re
                 entry.name
             );
         }
+        validate_prefer_models(&fb.entry.name, &fb.entry.prefer_models)?;
         let fb_is_local = !fb.cloud && location(&fb.entry.base_url) == "local";
         targets.push(FallbackTarget {
             name: fb.entry.name.clone(),
@@ -366,6 +387,7 @@ fn resolve_fallbacks(primary: &Known, all: &[Known], strict_missing: bool) -> Re
             key: key_source(&fb.entry),
             model: fb.entry.model.clone(),
             context_tokens: fb.entry.context_tokens,
+            prefer_models: fb.entry.prefer_models.clone(),
             is_local: fb_is_local,
         });
     }
@@ -387,6 +409,7 @@ fn reach(known: &Known, fallbacks: Vec<FallbackTarget>, skipped_fallbacks: Vec<S
         key,
         model: e.model.clone(),
         context_tokens: e.context_tokens,
+        prefer_models: e.prefer_models.clone(),
         location: location.into(),
         fallbacks,
         skipped_fallbacks,
@@ -421,9 +444,14 @@ impl Provider for Endpoints {
                 let loc = if k.cloud { "cloud" } else { location(&k.entry.base_url) };
                 let what = if loc == "cloud" { "Model off this machine" } else { "OpenAI-compatible server" };
                 let needs_setup = resolve_fallbacks(k, &all, false).err().map(|e| format!("{e:#}"));
+                let shown_model = if omakai_core::is_auto_model(&k.entry.model) {
+                    "auto"
+                } else {
+                    k.entry.model.as_str()
+                };
                 RecipeInfo {
                     name: k.entry.name.clone(),
-                    description: format!("{what} at {} ({})", k.entry.base_url, k.entry.model),
+                    description: format!("{what} at {} ({shown_model})", k.entry.base_url),
                     context_tokens: Some(k.entry.context_tokens),
                     downloaded: true,
                     source: "user".into(),
@@ -550,5 +578,30 @@ mod tests {
         };
         assert!(eps.add(second).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "not = [valid toml");
+
+        // Validates prefer_models entries (non-empty, no control chars, not "auto").
+        let clean_dir = tempfile::tempdir().unwrap();
+        let clean_eps = Endpoints {
+            config: super::Config::default(),
+            file: clean_dir.path().join("endpoints.toml"),
+        };
+        for bad_pref in ["", "   ", "bad\x07id", "auto", " AUTO "] {
+            let entry = EndpointEntry {
+                name: "auto-ep".into(),
+                base_url: "http://127.0.0.1:8080/v1".into(),
+                model: "auto".into(),
+                prefer_models: vec![bad_pref.into()],
+                ..Default::default()
+            };
+            assert!(clean_eps.add(entry).is_err(), "must reject prefer_models entry `{bad_pref:?}`");
+        }
+        let valid_auto = EndpointEntry {
+            name: "auto-ep".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "auto".into(),
+            prefer_models: vec!["qwen4-35b-a3b".into()],
+            ..Default::default()
+        };
+        clean_eps.add(valid_auto).unwrap();
     }
 }

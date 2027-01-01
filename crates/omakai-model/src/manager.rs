@@ -174,7 +174,26 @@ impl Manager {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn resolved_active_model(base: &ActiveModel, client: Option<&Arc<dyn ModelClient>>) -> ActiveModel {
+        let mut model = base.clone();
+        if let Some((resolved_id, resolved_ctx)) = client.and_then(|c| c.resolved_model()) {
+            model.model = resolved_id;
+            if let Some(ctx) = resolved_ctx.filter(|&c| c > 0) {
+                model.context_tokens = ctx;
+            }
+        }
+        model
+    }
+
     fn set_active(&self, active: Option<(Choice, Serving)>) -> Option<ActiveModel> {
+        self.set_active_with_client(active, None)
+    }
+
+    fn set_active_with_client(
+        &self,
+        active: Option<(Choice, Serving)>,
+        warmed: Option<(Arc<dyn ModelClient>, CancellationToken)>,
+    ) -> Option<ActiveModel> {
         let active = active.map(|(choice, serving)| {
             let model = ActiveModel {
                 recipe: choice.shown.clone(),
@@ -184,14 +203,25 @@ impl Manager {
             };
             Active { choice, serving, model }
         });
-        let model = active.as_ref().map(|a| a.model.clone());
         let mut state = self.state();
-        state.active = active;
-        state.client = None;
         if let Some(stop) = state.client_stop.take() {
             stop.cancel();
         }
-        model
+        let (new_client, new_stop) = match (&active, warmed) {
+            (Some(_), Some((c, s))) => (Some(c), Some(s)),
+            (_, Some((_, s))) => {
+                s.cancel();
+                (None, None)
+            }
+            _ => (None, None),
+        };
+        state.active = active;
+        state.client = new_client;
+        state.client_stop = new_stop;
+        state
+            .active
+            .as_ref()
+            .map(|a| Self::resolved_active_model(&a.model, state.client.as_ref()))
     }
 
     fn was_active(&self) -> Option<Choice> {
@@ -327,7 +357,10 @@ impl Manager {
     fn build_client(serving: &Serving, retry_stop: CancellationToken) -> Result<Arc<dyn ModelClient>> {
         if serving.fallbacks.is_empty() && serving.skipped_fallbacks.is_empty() {
             return Ok(Arc::new(
-                OpenAiClient::new(&serving.base_url, serving.key.read()?, &serving.model).with_retry_stop(retry_stop),
+                OpenAiClient::new(&serving.base_url, serving.key.read()?, &serving.model)
+                    .with_prefer_models(serving.prefer_models.clone())
+                    .with_default_context_tokens(serving.context_tokens)
+                    .with_retry_stop(retry_stop),
             ));
         }
         let mut skipped = serving.skipped_fallbacks.clone();
@@ -358,6 +391,8 @@ impl Manager {
                 context_tokens: serving.context_tokens,
                 is_local: serving.location == "local",
                 client: OpenAiClient::new(&serving.base_url, primary_key, &serving.model)
+                    .with_prefer_models(serving.prefer_models.clone())
+                    .with_default_context_tokens(serving.context_tokens)
                     .with_retry_stop(retry_stop.clone()),
             };
             let chain = FallbackClient::new(vec![primary])
@@ -379,6 +414,8 @@ impl Manager {
             context_tokens: serving.context_tokens,
             is_local: serving.location == "local",
             client: OpenAiClient::new(&serving.base_url, primary_key, &serving.model)
+                .with_prefer_models(serving.prefer_models.clone())
+                .with_default_context_tokens(serving.context_tokens)
                 .with_retry_policy(fast_retry)
                 .with_first_token_timeout(ttft_timeout)
                 .with_retry_stop(retry_stop.clone()),
@@ -387,6 +424,8 @@ impl Manager {
         for (idx, (fb, api_key)) in usable_fallbacks.into_iter().enumerate() {
             let is_last = idx + 1 == total_fallbacks;
             let mut client = OpenAiClient::new(&fb.base_url, api_key, &fb.model)
+                .with_prefer_models(fb.prefer_models.clone())
+                .with_default_context_tokens(fb.context_tokens)
                 .with_first_token_timeout(ttft_timeout)
                 .with_retry_stop(retry_stop.clone());
             if !is_last {
@@ -411,6 +450,10 @@ impl Manager {
     /// One chat call with a single tool; the model must call it.
     async fn check(&self, serving: &Serving) -> Result<()> {
         let client = Self::build_client(serving, CancellationToken::new())?;
+        self.check_client(client.as_ref()).await
+    }
+
+    async fn check_client(&self, client: &dyn ModelClient) -> Result<()> {
         let request = ChatRequest {
             messages: vec![
                 Message::system("You are being tested. Call the tool you are given."),
@@ -482,7 +525,16 @@ impl Manager {
 #[async_trait]
 impl ModelManager for Manager {
     async fn list(&self) -> Result<Vec<RecipeInfo>> {
-        let active = self.was_active();
+        let (active, active_is_auto, resolved) = {
+            let state = self.state();
+            let active = state.active.as_ref().map(|a| a.choice.clone());
+            let active_is_auto = state
+                .active
+                .as_ref()
+                .is_some_and(|a| omakai_core::is_auto_model(&a.serving.model));
+            let resolved = state.client.as_ref().and_then(|c| c.resolved_model());
+            (active, active_is_auto, resolved)
+        };
         let catalog = self.catalog().await;
         // Asked only of a provider that has models to show.
         let mut waits_for: Vec<Option<String>> = vec![None; self.providers.len()];
@@ -497,6 +549,18 @@ impl ModelManager for Manager {
             .into_iter()
             .map(|(choice, mut info)| {
                 let is_active = active.as_ref().is_some_and(|a| a.provider == choice.provider && a.name == choice.name);
+                if is_active
+                    && active_is_auto
+                    && let Some((ref resolved_id, resolved_ctx)) = resolved
+                {
+                    if let Some(pos) = info.description.rfind("(auto)") {
+                        info.description
+                            .replace_range(pos..pos + "(auto)".len(), &format!("(auto -> {resolved_id})"));
+                    }
+                    if let Some(ctx) = resolved_ctx.filter(|&c| c > 0) {
+                        info.context_tokens = Some(ctx);
+                    }
+                }
                 if is_active && let Some(ref note) = notice {
                     info.description = format!("{} — {note}", info.description);
                 }
@@ -516,11 +580,17 @@ impl ModelManager for Manager {
 
     async fn active(&self) -> Option<ActiveModel> {
         self.ask_the_endpoint().await;
-        self.state().active.as_ref().map(|a| a.model.clone())
+        let state = self.state();
+        state
+            .active
+            .as_ref()
+            .map(|a| Self::resolved_active_model(&a.model, state.client.as_ref()))
     }
 
     async fn client(&self) -> Result<Arc<dyn ModelClient>> {
-        if let Some(client) = self.state().client.clone() {
+        let existing = self.state().client.clone();
+        if let Some(client) = existing {
+            client.warm_auto().await;
             return Ok(client);
         }
         if self.state().active.is_none() {
@@ -532,13 +602,22 @@ impl ModelManager for Manager {
         };
         let stop = CancellationToken::new();
         let client = Self::build_client(&serving, stop.clone())?;
-        let mut state = self.state();
-        if state.active.is_none() {
-            stop.cancel();
-            bail!("No model is running. Start one with `omakai model use <name>`; `omakai model list` shows the models.");
-        }
-        state.client = Some(client.clone());
-        state.client_stop = Some(stop);
+        let client = {
+            let mut state = self.state();
+            if state.active.is_none() {
+                stop.cancel();
+                bail!("No model is running. Start one with `omakai model use <name>`; `omakai model list` shows the models.");
+            }
+            if let Some(existing) = state.client.clone() {
+                stop.cancel();
+                existing
+            } else {
+                state.client = Some(client.clone());
+                state.client_stop = Some(stop);
+                client
+            }
+        };
+        client.warm_auto().await;
         Ok(client)
     }
 
@@ -562,7 +641,7 @@ impl ModelManager for Manager {
             .or_else(|| up.iter().find(|(u, ready)| *ready && *u != wanted).map(|(u, _)| u.clone()));
         let others: Vec<Choice> = up.iter().map(|(u, _)| u.clone()).filter(|u| *u != wanted).collect();
 
-        let serving = if provider.holds_memory() {
+        let (serving, warmed_client) = if provider.holds_memory() {
             // One model fits at a time: stop every other one that holds memory, whichever
             // provider runs it, and only then load the new one.
             if let Some(stop) = self.state().client_stop.as_ref() {
@@ -583,22 +662,36 @@ impl ModelManager for Manager {
                 }
                 self.checked.lock().unwrap_or_else(|p| p.into_inner()).insert(key);
             }
-            serving
+            (serving, None)
         } else {
             // An endpoint is already running somewhere, so it is checked first: when it
-            // does not work, the local model was never touched.
+            // does not work, the local model was never touched. Reuse the checked client so
+            // `model = "auto"` endpoints immediately expose their discovered model & context.
             let serving = provider.start(&wanted.name, &progress).await?;
             say(&progress, "check", format!("Checking that {} can call tools.", wanted.shown)).await;
-            if let Err(e) = self.check(&serving).await {
+            let check_stop = CancellationToken::new();
+            let checked_client = match Self::build_client(&serving, check_stop.clone()) {
+                Ok(client) => client,
+                Err(e) => {
+                    check_stop.cancel();
+                    let still = previous.as_ref().map_or("No model is running.".to_string(), |p| format!("{} is still in use.", p.shown));
+                    bail!("Could not switch to {}: it failed the tool-call check: {e:#}. {still}", wanted.shown);
+                }
+            };
+            if let Err(e) = self.check_client(checked_client.as_ref()).await {
+                check_stop.cancel();
                 let still = previous.as_ref().map_or("No model is running.".to_string(), |p| format!("{} is still in use.", p.shown));
                 bail!("Could not switch to {}: it failed the tool-call check: {e:#}. {still}", wanted.shown);
             }
             let why = format!(" to free the GPU: {} runs at {}, not on it", wanted.shown, serving.base_url);
-            self.stop_others(&others, &why, &progress).await?;
-            serving
+            if let Err(e) = self.stop_others(&others, &why, &progress).await {
+                check_stop.cancel();
+                return Err(e);
+            }
+            (serving, Some((checked_client, check_stop)))
         };
 
-        let active = self.set_active(Some((wanted.clone(), serving)));
+        let active = self.set_active_with_client(Some((wanted.clone(), serving)), warmed_client);
         self.state().stopped = false;
         record_choice(&self.dirs, provider.id(), &wanted.name)?;
         active.ok_or_else(|| anyhow!("the model was started but is not recorded as active"))

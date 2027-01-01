@@ -95,6 +95,7 @@ pub struct FallbackTarget {
     pub key: KeySource,
     pub model: String,
     pub context_tokens: u32,
+    pub prefer_models: Vec<String>,
     pub is_local: bool,
 }
 
@@ -104,9 +105,10 @@ pub struct Serving {
     pub name: String,
     pub base_url: String,
     pub key: KeySource,
-    /// Sent as `model` in chat requests.
+    /// Sent as `model` in chat requests, or `"auto"` for dynamic `/models` discovery.
     pub model: String,
     pub context_tokens: u32,
+    pub prefer_models: Vec<String>,
     /// `local` or `cloud`.
     pub location: String,
     pub fallbacks: Vec<FallbackTarget>,

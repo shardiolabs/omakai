@@ -425,8 +425,9 @@ async fn model_connect(
     use_now: bool,
 ) -> Result<()> {
     use omakai_model::endpoint_connect::{
-        ProbeErrorKind, ProbeOutcome, candidate_base_urls, is_cleartext_remote, normalize_base_url, probe_endpoint,
-        remove_managed_key, sanitize_display, suggest_name, validate_endpoint_name, write_managed_key,
+        AutoProbeOutcome, ProbeErrorKind, ProbeOutcome, candidate_base_urls, is_cleartext_remote, normalize_base_url,
+        probe_endpoint_with_auto, remove_managed_key, sanitize_display, suggest_name, validate_endpoint_name,
+        write_managed_key,
     };
 
     // Validate explicit flags before prompting or making network requests.
@@ -485,7 +486,7 @@ async fn model_connect(
     }
 
     note(&format!("Checking {normalized}..."));
-    let outcome = match probe_endpoint(&normalized, probe_key.as_deref()).await {
+    let auto_probe = match probe_endpoint_with_auto(&normalized, probe_key.as_deref()).await {
         Ok(outcome) => outcome,
         Err(e) if e.kind == ProbeErrorKind::Unauthorized && key_env.is_some() && probe_key.is_none() => {
             let var = key_env.as_deref().unwrap_or_default();
@@ -494,7 +495,10 @@ async fn model_connect(
                 note(&format!(
                     "Note: `{var}` is not set in this shell, so /models could not be probed; continuing because omakaid reads `{var}` from its own environment."
                 ));
-                ProbeOutcome { base_url: preferred, models: vec![], note: None }
+                AutoProbeOutcome {
+                    probe: ProbeOutcome { base_url: preferred, models: vec![], note: None },
+                    top_auto_model: None,
+                }
             } else {
                 anyhow::bail!(
                     "Cannot probe {normalized}/models because `{var}` is not set in this shell. Export `{var}` here to discover models, or pass `--model <id>`."
@@ -518,7 +522,7 @@ async fn model_connect(
             }
             probe_key = Some(secret.clone());
             inline_key = Some(secret);
-            probe_endpoint(&normalized, probe_key.as_deref()).await?
+            probe_endpoint_with_auto(&normalized, probe_key.as_deref()).await?
         }
         Err(e) if !interactive && e.kind == ProbeErrorKind::Unauthorized && probe_key.is_none() => {
             anyhow::bail!(
@@ -528,6 +532,7 @@ async fn model_connect(
         }
         Err(e) => return Err(e.into()),
     };
+    let AutoProbeOutcome { probe: outcome, top_auto_model } = auto_probe;
 
     if let Some(msg) = &outcome.note {
         note(&sanitize_display(msg));
@@ -536,8 +541,13 @@ async fn model_connect(
     let (chosen_model, discovered_context): (String, Option<u32>) = match model {
         Some(m) => {
             let trimmed = m.trim().to_string();
-            let ctx = outcome.models.iter().find(|d| d.id == trimmed).and_then(|d| d.context_tokens);
-            (trimmed, ctx)
+            if omakai_core::is_auto_model(&trimmed) {
+                let ctx = top_auto_model.and_then(|d| d.context_tokens);
+                ("auto".to_string(), ctx)
+            } else {
+                let ctx = outcome.models.iter().find(|d| d.id == trimmed).and_then(|d| d.context_tokens);
+                (trimmed, ctx)
+            }
         }
         None if outcome.models.len() == 1 => {
             let only = &outcome.models[0];

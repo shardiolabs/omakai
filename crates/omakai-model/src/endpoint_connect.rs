@@ -32,6 +32,13 @@ pub struct ProbeOutcome {
     pub note: Option<String>,
 }
 
+/// Extended probe outcome including the top auto-eligible model discovered from `/models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoProbeOutcome {
+    pub probe: ProbeOutcome,
+    pub top_auto_model: Option<DiscoveredModel>,
+}
+
 /// Failure category returned by [`probe_endpoint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeErrorKind {
@@ -182,6 +189,15 @@ pub fn candidate_base_urls(normalized: &str) -> Vec<String> {
 
 /// Probe `raw_url` to detect the working OpenAI base URL and discover advertised models.
 pub async fn probe_endpoint(raw_url: &str, api_key: Option<&str>) -> std::result::Result<ProbeOutcome, ProbeError> {
+    probe_endpoint_with_auto(raw_url, api_key).await.map(|o| o.probe)
+}
+
+/// Probe `raw_url` for advertised models and also identify the top auto-eligible model
+/// (when `model = "auto"` is requested).
+pub async fn probe_endpoint_with_auto(
+    raw_url: &str,
+    api_key: Option<&str>,
+) -> std::result::Result<AutoProbeOutcome, ProbeError> {
     let normalized = normalize_base_url(raw_url).map_err(|e| ProbeError::new(ProbeErrorKind::InvalidUrl, format!("{e:#}")))?;
     let candidates = candidate_base_urls(&normalized);
     let client = reqwest::Client::builder()
@@ -226,10 +242,29 @@ pub async fn probe_endpoint(raw_url: &str, api_key: Option<&str>) -> std::result
                 .await
                 .map_err(|e| ProbeError::new(ProbeErrorKind::Unreachable, format!("{e:#}")))?;
             if let Some(models) = parse_models_json(&body) {
+                let top_auto_model = crate::auto_models::parse_auto_candidates(&body).and_then(|parsed| {
+                    let ranked = crate::auto_models::rank_candidates(
+                        &parsed.candidates,
+                        &[],
+                        None,
+                        &std::collections::HashMap::new(),
+                        std::time::Instant::now(),
+                        0,
+                        crate::provider::FALLBACK_CONTEXT,
+                        false,
+                    );
+                    ranked.into_iter().next().map(|c| DiscoveredModel {
+                        id: c.id,
+                        context_tokens: c.context_tokens,
+                    })
+                });
                 let note = models
                     .is_empty()
                     .then(|| "The server answered, but reported no models. Enter a model ID manually.".to_string());
-                return Ok(ProbeOutcome { base_url: base.clone(), models, note });
+                return Ok(AutoProbeOutcome {
+                    probe: ProbeOutcome { base_url: base.clone(), models, note },
+                    top_auto_model,
+                });
             }
             saw_non_json = true;
             if fallback_base.is_none() {
@@ -269,7 +304,10 @@ pub async fn probe_endpoint(raw_url: &str, api_key: Option<&str>) -> std::result
     } else {
         "No models were discovered. Enter a model ID manually."
     };
-    Ok(ProbeOutcome { base_url: preferred, models: vec![], note: Some(note.into()) })
+    Ok(AutoProbeOutcome {
+        probe: ProbeOutcome { base_url: preferred, models: vec![], note: Some(note.into()) },
+        top_auto_model: None,
+    })
 }
 
 async fn read_bounded(mut resp: reqwest::Response) -> Result<String> {
@@ -339,23 +377,16 @@ pub fn parse_models_json(text: &str) -> Option<Vec<DiscoveredModel>> {
 }
 
 fn extract_context_tokens(item: &Value) -> Option<u32> {
-    let candidate = item
-        .get("context_length")
-        .or_else(|| item.get("max_model_len"))
-        .or_else(|| item.get("context_window"))
-        .or_else(|| item.get("max_context_length"))
-        .or_else(|| item.get("input_token_limit"))
-        .or_else(|| item.get("meta").and_then(|m| m.get("n_ctx_train")))
-        .and_then(Value::as_u64)?;
-    if candidate == 0 {
-        return None;
-    }
-    u32::try_from(candidate).ok()
+    crate::auto_models::extract_auto_context_tokens(item)
 }
 
 /// Suggest a valid, unique endpoint name derived from `model` (falling back to the host of `base_url`).
 pub fn suggest_name(base_url: &str, model: &str, existing: &[String]) -> String {
-    let from_model = model.trim().rsplit('/').next().unwrap_or_default();
+    let from_model = if omakai_core::is_auto_model(model) {
+        ""
+    } else {
+        model.trim().rsplit('/').next().unwrap_or_default()
+    };
     let mut slug = sanitize_name(from_model);
     if slug.is_empty()
         && let Ok(parsed) = reqwest::Url::parse(base_url)

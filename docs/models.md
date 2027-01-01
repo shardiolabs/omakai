@@ -252,6 +252,22 @@ Keys are never written into `endpoints.toml` or `config.toml` and never sent ove
 
 Omakai does not start an endpoint's server, so it asks whether it is there: when the daemon starts, and every 20 seconds after. While the server does not answer, the status says no model is running instead of ready, and a local model that is up is used in its place. When the server is back, Omakai takes it up again by itself.
 
+### Automatic endpoint model selection (`model = "auto"`)
+
+An endpoint can set `model = "auto"` (via `omakai model connect <url> --model auto`, `omakai model endpoint add <name> <url> --model auto`, or `[[model.endpoints]]` in `config.toml`) to discover and select an available tool-capable chat model from `<base_url>/models` dynamically:
+
+```toml
+[[model.endpoints]]
+name = "shardio"
+base_url = "https://api.shardio.ai/v1"
+model = "auto"
+api_key_file = "~/.config/omakai/endpoint-keys/shardio.key"
+prefer_models = ["qwen4-35b-a3b", "gemma4-26b-a4b"]
+```
+
+- **Capability & availability filtering.** Omakai streams `/models` (bounded to 8 MiB), skips models marked unavailable, retired, embedding/rerank/audio/image-only, or `supports_tools = false`, and ranks healthy candidates by vision fit on image turns, prompt context fit, per-session stickiness (preserving KV prefix cache hits across turns), optional `prefer_models` order, class tier, context window, and throughput.
+- **Intra-endpoint and cross-endpoint failover.** If the selected model fails before the first streamed token (such as `503` when capacity shifts, or context-window overflow when a larger-context model is available), Omakai cools that candidate for 30 seconds, refreshes `/models` once, and tries the next candidate automatically — or fails over to configured `fallbacks` when no tool-capable model is available on the endpoint. `omakai status` and `omakai model list` (`(auto -> <resolved-id>)`) report the live resolved model and its discovered `context_tokens`.
+
 ### Endpoint fallbacks
 
 An endpoint in `config.toml` (or `endpoints.toml`) can name up to three ordered fallback sibling endpoints in `fallbacks`:
