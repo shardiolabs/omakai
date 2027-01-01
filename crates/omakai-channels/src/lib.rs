@@ -20,6 +20,18 @@ pub use manager::{
 };
 pub use runner::{Runner, split_message};
 
+/// How a transport should deliver a live turn progress card update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressUpdate {
+    /// Create a silent live progress card (storing its message id) or edit the active card in place.
+    Live,
+    /// Finalize an already-open live card in place and clear its tracked message id; no-op when none is open.
+    SealOpen,
+    /// Ensure the card is visible and immediately sealed in one request: edit and clear if open,
+    /// or send one silent message without tracking its message id if not yet open.
+    OpenAndSeal,
+}
+
 use async_trait::async_trait;
 use omakai_core::CancellationToken;
 use omakai_proto::{AudioInput, Decision, Event, ImageInput, PromptParams, Reply, SecretRequest};
@@ -227,11 +239,8 @@ pub trait Channel: Send + Sync {
     fn supports_progress(&self) -> bool {
         false
     }
-    /// Create or edit the active live progress card in place (`seal = false`), or finalize
-    /// any currently open card in place and clear its tracked message id (`seal = true`) so
-    /// subsequent steps start a fresh card below intervening messages. When no card is open,
-    /// `seal = true` does not create a new message.
-    async fn send_progress(&self, _text: &str, _seal: bool) -> Result<(), ChannelError> {
+    /// Deliver or seal the active live turn progress card according to `mode`.
+    async fn send_progress(&self, _text: &str, _mode: ProgressUpdate) -> Result<(), ChannelError> {
         Ok(())
     }
     /// Called at the start of each new turn so channels can reset per-turn state (such as

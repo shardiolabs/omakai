@@ -3986,6 +3986,7 @@ async fn telegram_runner_streams_silent_progress_card_seals_across_approval_and_
     // -> final sealed editMessageText (104, ✓ Done · 3 steps) -> final answer sendMessage (105).
     assert!(calls[0].0.ends_with("/sendMessage"));
     assert_eq!(calls[0].1["disable_notification"], true);
+    assert!(calls[0].1.get("parse_mode").is_none(), "progress cards must use plain text without parse_mode");
     assert!(calls[0].1["text"].as_str().unwrap().contains("Plan: I will check logs"));
 
     let approval_pos = calls
@@ -3994,8 +3995,11 @@ async fn telegram_runner_streams_silent_progress_card_seals_across_approval_and_
         .expect("approval message sent");
     let pre_seal = &calls[approval_pos - 1];
     assert!(pre_seal.0.ends_with("/editMessageText"));
+    assert!(pre_seal.1.get("parse_mode").is_none());
     let first_progress_id = pre_seal.1["message_id"].as_i64().unwrap();
-    assert!(pre_seal.1["text"].as_str().unwrap().starts_with("Waiting for approval · step 2"));
+    let pre_seal_text = pre_seal.1["text"].as_str().unwrap();
+    assert!(pre_seal_text.starts_with("Waiting for approval · step 2"), "{pre_seal_text}");
+    assert!(pre_seal_text.contains("⏸ Run: rm -f /tmp/stale.log"), "{pre_seal_text}");
 
     let post_calls = &calls[approval_pos + 1..];
     let second_open = post_calls

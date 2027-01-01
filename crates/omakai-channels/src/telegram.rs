@@ -5,8 +5,8 @@
 
 use crate::multipart::Form;
 use crate::{
-    Channel, ChannelError, Inbound, MenuAction, MenuItem, Preview, default_secret_message, format_text_menu, markdown,
-    read_bounded, store, voice,
+    Channel, ChannelError, Inbound, MenuAction, MenuItem, Preview, ProgressUpdate, default_secret_message,
+    format_text_menu, markdown, read_bounded, store, voice,
 };
 use async_trait::async_trait;
 use omakai_proto::{AudioInput, Decision, ImageInput, SecretRequest};
@@ -826,26 +826,27 @@ impl Channel for Telegram {
         true
     }
 
-    async fn send_progress(&self, text: &str, seal: bool) -> Result<(), ChannelError> {
+    async fn send_progress(&self, text: &str, mode: ProgressUpdate) -> Result<(), ChannelError> {
         let clamped = clamp_progress_chars(text, 3800);
+        let seals = matches!(mode, ProgressUpdate::SealOpen | ProgressUpdate::OpenAndSeal);
         if clamped.trim().is_empty() {
-            if seal {
+            if seals {
                 *self.progress_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = None;
             }
             return Ok(());
         }
-        let html = to_telegram_html(clamped);
         let existing_id = {
             let mut guard = self.progress_msg_id.lock().unwrap_or_else(|p| p.into_inner());
-            if seal { guard.take() } else { *guard }
+            if seals { guard.take() } else { *guard }
         };
 
+        // Plain text (no `parse_mode`), like `send_approval_with_options`, so `*`, `_`, `<id>`,
+        // and `[x](url)` in commands arrive verbatim and never trigger 400 entity fallback retries.
         if let Some(msg_id) = existing_id {
             let edit_payload = json!({
                 "chat_id": self.chat_id,
                 "message_id": msg_id,
-                "text": html,
-                "parse_mode": "HTML",
+                "text": clamped,
                 "link_preview_options": { "is_disabled": true },
             });
             let (status, body) = self.post_json_bounded("editMessageText", &edit_payload).await?;
@@ -854,64 +855,30 @@ impl Channel for Telegram {
             }
             if status == StatusCode::BAD_REQUEST && is_missing_edit_target_error(&body) {
                 *self.progress_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                if seal {
+                if mode == ProgressUpdate::SealOpen {
                     return Ok(());
-                }
-            } else if status == StatusCode::BAD_REQUEST {
-                let plain_edit = json!({
-                    "chat_id": self.chat_id,
-                    "message_id": msg_id,
-                    "text": clamped,
-                    "link_preview_options": { "is_disabled": true },
-                });
-                let (fb_status, fb_body) = self.post_json_bounded("editMessageText", &plain_edit).await?;
-                if fb_status.is_success() || (fb_status == StatusCode::BAD_REQUEST && is_not_modified_error(&fb_body)) {
-                    return Ok(());
-                }
-                if fb_status == StatusCode::BAD_REQUEST && is_missing_edit_target_error(&fb_body) {
-                    *self.progress_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                    if seal {
-                        return Ok(());
-                    }
-                } else {
-                    return Err(self.classify_http_sanitized(fb_status, &fb_body));
                 }
             } else {
                 return Err(self.classify_http_sanitized(status, &body));
             }
-        } else if seal {
+        } else if mode == ProgressUpdate::SealOpen {
             return Ok(());
         }
 
         let send_payload = json!({
             "chat_id": self.chat_id,
-            "text": html,
-            "parse_mode": "HTML",
+            "text": clamped,
             "disable_notification": true,
             "link_preview_options": { "is_disabled": true },
         });
         let (status, body) = self.post_json_bounded("sendMessage", &send_payload).await?;
         if status.is_success() {
-            if let Some(id) = parse_sent_message_id(&body) {
+            if mode == ProgressUpdate::Live
+                && let Some(id) = parse_sent_message_id(&body)
+            {
                 *self.progress_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
             }
             return Ok(());
-        }
-        if status == StatusCode::BAD_REQUEST {
-            let plain_send = json!({
-                "chat_id": self.chat_id,
-                "text": clamped,
-                "disable_notification": true,
-                "link_preview_options": { "is_disabled": true },
-            });
-            let (fb_status, fb_body) = self.post_json_bounded("sendMessage", &plain_send).await?;
-            if fb_status.is_success() {
-                if let Some(id) = parse_sent_message_id(&fb_body) {
-                    *self.progress_msg_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
-                }
-                return Ok(());
-            }
-            return Err(self.classify_http_sanitized(fb_status, &fb_body));
         }
         Err(self.classify_http_sanitized(status, &body))
     }
@@ -1640,8 +1607,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_progress_posts_silently_edits_in_place_tolerates_not_modified_and_resets_on_seal_or_begin_turn() {
-        use super::{Channel, Telegram};
+    async fn send_progress_posts_plain_text_silently_edits_in_place_and_seals_in_single_request() {
+        use super::{Channel, ProgressUpdate, Telegram};
         use std::sync::{Arc, Mutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1711,17 +1678,10 @@ mod tests {
                             r#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}"#
                                 .to_string(),
                         ),
-                        // 3rd edit: HTML entity rejection -> plain-text fallback without parse_mode
-                        3 => (
-                            "400 Bad Request",
-                            r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}"#
-                                .to_string(),
-                        ),
-                        4 => ("200 OK", r#"{"ok":true,"result":true}"#.to_string()),
-                        // 5th edit: seal=true -> 200 OK
-                        5 => ("200 OK", r#"{"ok":true,"result":true}"#.to_string()),
-                        // 6th edit (after new message 502): message deleted by user -> falls back to sendMessage 503
-                        6 => (
+                        // 3rd edit: SealOpen -> 200 OK
+                        3 => ("200 OK", r#"{"ok":true,"result":true}"#.to_string()),
+                        // 4th edit (on message 503): message deleted by user -> falls back to sendMessage 504
+                        4 => (
                             "400 Bad Request",
                             r#"{"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}"#
                                 .to_string(),
@@ -1748,88 +1708,118 @@ mod tests {
         );
         assert!(tg.supports_progress());
 
-        // Sealing when no card is open must NOT send any message.
-        tg.send_progress("✓ Done · 1 step (0s)", true).await.unwrap();
+        // SealOpen when no card is open makes ZERO HTTP requests.
+        tg.send_progress("✓ Done · 1 step (0s)", ProgressUpdate::SealOpen)
+            .await
+            .unwrap();
         assert!(calls.lock().unwrap().is_empty());
 
-        // 1. Opening card uses sendMessage with disable_notification=true and captures message_id 501.
-        tg.send_progress("Working on it · step 1 (0s)\nPlan: Check `status`\n\n⋯ Run: df -h", false)
-            .await
-            .unwrap();
-        // 2. Next update edits message_id 501 in place.
-        tg.send_progress("Working on it · step 2 (1s)\nPlan: Check `status`\n\n✓ Run: df -h\n⋯ Run: free -m", false)
-            .await
-            .unwrap();
+        // 1. Live opening card sends plain-text sendMessage (no parse_mode, raw `*`/`_`/`<id>` preserved),
+        //    disable_notification=true, and captures message_id 501.
+        tg.send_progress(
+            "Working on it · step 1 (0s)\n\n⋯ Run: ls *foo* __init__.py <id>",
+            ProgressUpdate::Live,
+        )
+        .await
+        .unwrap();
+        // 2. Next Live update edits message_id 501 in place as plain text.
+        tg.send_progress(
+            "Working on it · step 2 (3s)\n\n✓ Run: ls *foo* __init__.py <id>\n⋯ Run: free -m",
+            ProgressUpdate::Live,
+        )
+        .await
+        .unwrap();
         // 3. "message is not modified" on 400 is tolerated as Ok(()).
-        tg.send_progress("Working on it · step 2 (1s)\nPlan: Check `status`\n\n✓ Run: df -h\n⋯ Run: free -m", false)
+        tg.send_progress(
+            "Working on it · step 2 (3s)\n\n✓ Run: ls *foo* __init__.py <id>\n⋯ Run: free -m",
+            ProgressUpdate::Live,
+        )
+        .await
+        .unwrap();
+        // 4. SealOpen finalizes message_id 501 in place and clears progress_msg_id.
+        tg.send_progress("✓ Done · 2 steps (4s)", ProgressUpdate::SealOpen)
             .await
             .unwrap();
-        // 4. Other 400 retries once as plain text without parse_mode.
-        tg.send_progress("Working on it · step 2 (2s)", false).await.unwrap();
-        // 5. seal=true finalizes message_id 501 in place and clears progress_msg_id.
-        tg.send_progress("✓ Done · 2 steps (2s)", true).await.unwrap();
-        // Redundant seal=true with no open card makes zero requests.
         let count_after_seal = calls.lock().unwrap().len();
-        tg.send_progress("✓ Done · 2 steps (2s)", true).await.unwrap();
+        tg.send_progress("✓ Done · 2 steps (4s)", ProgressUpdate::SealOpen)
+            .await
+            .unwrap();
         assert_eq!(calls.lock().unwrap().len(), count_after_seal);
 
-        // 6. Post-seal update sends a brand-new message (502); when edit returns "message to edit not found",
-        //    it clears progress_msg_id and falls back to sendMessage (503).
-        let long_unicode = format!("Working on it · {}", "é".repeat(4100));
-        tg.send_progress(&long_unicode, false).await.unwrap();
-        tg.send_progress("Recovered after missing message", false).await.unwrap();
+        // 5. OpenAndSeal when no card is open sends ONE silent sendMessage (502) and leaves
+        //    progress_msg_id = None (never sendMessage + editMessageText!).
+        tg.send_progress("Waiting for approval · step 1 (0s)\n\n⏸ Run: rm x", ProgressUpdate::OpenAndSeal)
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), count_after_seal + 1);
 
-        // 7. begin_turn() resets progress_msg_id so a new turn opens a fresh message (504).
+        // 6. Because OpenAndSeal left progress_msg_id = None, the next Live update sends a brand-new
+        //    message (503); when edit on 503 returns "message to edit not found", it falls back to sendMessage (504).
+        let long_unicode = format!("Working on it · {}", "é".repeat(4100));
+        tg.send_progress(&long_unicode, ProgressUpdate::Live).await.unwrap();
+        tg.send_progress("Recovered after missing message", ProgressUpdate::Live)
+            .await
+            .unwrap();
+
+        // 7. begin_turn() resets progress_msg_id so a new turn opens a fresh message (505).
         tg.begin_turn();
-        tg.send_progress("New turn step 1", false).await.unwrap();
+        tg.send_progress("New turn step 1", ProgressUpdate::Live).await.unwrap();
         srv.abort();
 
         let recorded = calls.lock().unwrap().clone();
-        // Call 0: initial sendMessage (msg_id -> 501)
+        // Call 0: initial plain-text sendMessage (msg_id -> 501)
         assert!(recorded[0].0.ends_with("/sendMessage"));
         assert_eq!(recorded[0].1["chat_id"], 4242);
         assert_eq!(recorded[0].1["disable_notification"], true);
-        assert_eq!(recorded[0].1["parse_mode"], "HTML");
+        assert!(recorded[0].1.get("parse_mode").is_none());
         assert_eq!(recorded[0].1["link_preview_options"]["is_disabled"], true);
-        assert!(recorded[0].1["text"].as_str().unwrap().contains("<code>status</code>"));
+        assert_eq!(
+            recorded[0].1["text"],
+            "Working on it · step 1 (0s)\n\n⋯ Run: ls *foo* __init__.py <id>"
+        );
 
-        // Call 1: editMessageText on 501
+        // Call 1: plain-text editMessageText on 501
         assert!(recorded[1].0.ends_with("/editMessageText"));
         assert_eq!(recorded[1].1["message_id"], 501);
-        assert_eq!(recorded[1].1["parse_mode"], "HTML");
+        assert!(recorded[1].1.get("parse_mode").is_none());
         assert_eq!(recorded[1].1["link_preview_options"]["is_disabled"], true);
 
         // Call 2: editMessageText on 501 ("message is not modified")
         assert!(recorded[2].0.ends_with("/editMessageText"));
         assert_eq!(recorded[2].1["message_id"], 501);
 
-        // Calls 3 & 4: HTML 400 -> plain-text retry without parse_mode on 501
-        assert_eq!(recorded[3].1["parse_mode"], "HTML");
+        // Call 3: SealOpen editMessageText on 501
+        assert!(recorded[3].0.ends_with("/editMessageText"));
+        assert_eq!(recorded[3].1["message_id"], 501);
+        assert_eq!(recorded[3].1["text"], "✓ Done · 2 steps (4s)");
+
+        // Call 4: OpenAndSeal unopened -> single silent sendMessage (502), not followed by editMessageText
+        assert!(recorded[4].0.ends_with("/sendMessage"));
+        assert_eq!(recorded[4].1["disable_notification"], true);
         assert!(recorded[4].1.get("parse_mode").is_none());
-        assert_eq!(recorded[4].1["message_id"], 501);
+        assert_eq!(recorded[4].1["text"], "Waiting for approval · step 1 (0s)\n\n⏸ Run: rm x");
 
-        // Call 5: seal=true editMessageText on 501
-        assert!(recorded[5].0.ends_with("/editMessageText"));
-        assert_eq!(recorded[5].1["message_id"], 501);
-        assert_eq!(recorded[5].1["text"], "✓ Done · 2 steps (2s)");
+        // Call 5: post-OpenAndSeal Live -> fresh sendMessage (503) clamped <= 3800 chars
+        assert!(recorded[5].0.ends_with("/sendMessage"));
+        assert_eq!(recorded[5].1["disable_notification"], true);
+        assert!(recorded[5].1["text"].as_str().unwrap().chars().count() <= 3800);
 
-        // Call 6: post-seal sendMessage (502) clamped safely on UTF-8 char boundary <= 3800 chars
-        assert!(recorded[6].0.ends_with("/sendMessage"));
-        assert_eq!(recorded[6].1["disable_notification"], true);
-        assert!(recorded[6].1["text"].as_str().unwrap().chars().count() <= 3800);
+        // Calls 6 & 7: editMessageText on 503 returns "message to edit not found" -> falls back to sendMessage (504)
+        assert!(recorded[6].0.ends_with("/editMessageText"));
+        assert_eq!(recorded[6].1["message_id"], 503);
+        assert!(recorded[7].0.ends_with("/sendMessage"));
+        assert_eq!(recorded[7].1["disable_notification"], true);
 
-        // Calls 7 & 8: editMessageText on 502 returns "message to edit not found" -> falls back to sendMessage (503)
-        assert!(recorded[7].0.ends_with("/editMessageText"));
-        assert_eq!(recorded[7].1["message_id"], 502);
+        // Call 8: after begin_turn(), sends fresh sendMessage (505) instead of editing 504
         assert!(recorded[8].0.ends_with("/sendMessage"));
-        assert_eq!(recorded[8].1["disable_notification"], true);
-
-        // Call 9: after begin_turn(), sends fresh sendMessage (504) instead of editing 503
-        assert!(recorded[9].0.ends_with("/sendMessage"));
-        assert_eq!(recorded[9].1["text"], "New turn step 1");
+        assert_eq!(recorded[8].1["text"], "New turn step 1");
 
         // Error messages never leak the bot token when Telegram is unreachable.
-        let err = tg.send_progress("offline", false).await.unwrap_err().to_string();
+        let err = tg
+            .send_progress("offline", ProgressUpdate::Live)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(!err.contains("SECRET_TG_TOKEN_99"), "leaked bot token in error: {err}");
     }
 }
