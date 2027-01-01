@@ -7683,3 +7683,262 @@ async fn http_504_context_deadline_exceeded_never_drops_earlier_turns_and_prose_
         );
     }
 }
+
+#[tokio::test]
+async fn loose_context_overflow_below_tight_preserves_turn_one_and_composite_fallback_recovers() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::{PromptParams, Reply};
+    use omakai_core::{
+        CancellationToken, ChatOutcome, ChatRequest, Message, ModelClient, ModelEvent,
+        SystemProfileSetting, ToolCall, Usage,
+    };
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+
+    enum StepOut {
+        Say(&'static str),
+        Call(&'static str, &'static str, &'static str),
+        Err(&'static str),
+    }
+
+    struct Scripted {
+        steps: Mutex<VecDeque<StepOut>>,
+        requests: Mutex<Vec<ChatRequest>>,
+    }
+
+    #[async_trait]
+    impl ModelClient for Scripted {
+        async fn chat(
+            &self,
+            request: ChatRequest,
+            _events: mpsc::Sender<ModelEvent>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<ChatOutcome> {
+            self.requests.lock().unwrap().push(request);
+            match self.steps.lock().unwrap().pop_front().expect("unexpected call") {
+                StepOut::Say(t) => Ok(ChatOutcome {
+                    message: Message::assistant(t, vec![]),
+                    usage: Usage {
+                        prompt_tokens: 500,
+                        cached_tokens: 0,
+                        completion_tokens: 10,
+                        ttft_ms: Some(5),
+                        total_ms: 10,
+                    },
+                    finish_reason: "stop".into(),
+                }),
+                StepOut::Call(id, name, args) => Ok(ChatOutcome {
+                    message: Message::assistant(
+                        "",
+                        vec![ToolCall {
+                            id: id.into(),
+                            name: name.into(),
+                            arguments: args.into(),
+                        }],
+                    ),
+                    usage: Usage {
+                        prompt_tokens: 1000,
+                        cached_tokens: 0,
+                        completion_tokens: 10,
+                        ttft_ms: Some(5),
+                        total_ms: 10,
+                    },
+                    finish_reason: "tool_calls".into(),
+                }),
+                StepOut::Err(e) => Err(anyhow::anyhow!("{e}")),
+            }
+        }
+    }
+
+    struct FixedMgr {
+        client: Arc<Scripted>,
+        ctx: u32,
+    }
+
+    #[async_trait]
+    impl omakai_core::ModelManager for FixedMgr {
+        async fn list(&self) -> anyhow::Result<Vec<omakai_core::proto::RecipeInfo>> {
+            Ok(vec![])
+        }
+        async fn active(&self) -> Option<omakai_core::proto::ActiveModel> {
+            Some(omakai_core::proto::ActiveModel {
+                recipe: "fixed".into(),
+                model: "m".into(),
+                context_tokens: self.ctx,
+                location: "cloud".into(),
+            })
+        }
+        async fn client(&self) -> anyhow::Result<Arc<dyn ModelClient>> {
+            Ok(self.client.clone())
+        }
+        async fn use_recipe(
+            &self,
+            _: &str,
+            _: mpsc::Sender<omakai_core::SwitchProgress>,
+        ) -> anyhow::Result<omakai_core::proto::ActiveModel> {
+            anyhow::bail!("unused")
+        }
+        async fn stop(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn add(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    // 1. 131,072-token window, ~85 KB history (16% of window, below `window_is_tight`), Turn 1 + two 40 KB tool results,
+    //    then loose `HTTP 400: the request exceeds the available context size, try increasing it`:
+    //    must compact the older 40 KB tool result WITHOUT dropping Turn 1 (`cut_seq == 0`)!
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let client = Arc::new(Scripted {
+        steps: Mutex::new(VecDeque::from([
+            StepOut::Say("turn-1-reply"),
+            StepOut::Call("c1", "big", r#"{"command":"dump1"}"#),
+            StepOut::Call("c2", "big", r#"{"command":"dump2"}"#),
+            StepOut::Err("the model endpoint returned HTTP 400: the request exceeds the available context size, try increasing it"),
+            StepOut::Say("recovered-keeping-turn-1"),
+        ])),
+        requests: Mutex::new(Vec::new()),
+    });
+    let big_tool = FakeTool::new("big", "Returns 40 KB.", &"B".repeat(40_000));
+    let mut config = Config::default();
+    config.system.profile = SystemProfileSetting::Generic;
+    config.agent.tool_output_bytes = 48_000;
+    config.agent.max_output_tokens = 8192;
+    let agent = Agent::new(AgentDeps {
+        config: config.clone(),
+        store: store.clone(),
+        models: Arc::new(FixedMgr {
+            client: client.clone(),
+            ctx: 131_072,
+        }),
+        core_tools: vec![big_tool],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(FakeApprover::default()),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    let (tx1, _rx1) = mpsc::channel(16);
+    let Reply::Turn { session, .. } = agent
+        .run_turn(
+            PromptParams {
+                session: None,
+                text: "keep-turn-1-marker".into(),
+                ..Default::default()
+            },
+            tx1,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected turn 1");
+    };
+
+    let (tx2, _rx2) = mpsc::channel(16);
+    let Reply::Turn { text, .. } = agent
+        .run_turn(
+            PromptParams {
+                session: Some(session.clone()),
+                text: "run two tools".into(),
+                ..Default::default()
+            },
+            tx2,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected turn 2");
+    };
+    assert_eq!(text, "recovered-keeping-turn-1");
+    assert_eq!(
+        store.session(&session).unwrap().unwrap().cut_seq,
+        0,
+        "loose HTTP 400 below window_is_tight must NEVER advance cut_seq or drop earlier turns"
+    );
+    let retry_req = client.requests.lock().unwrap().last().unwrap().clone();
+    assert!(
+        retry_req.messages.iter().any(|m| m.content.contains("keep-turn-1-marker")),
+        "Turn 1 must still be sent after in-turn tool compaction"
+    );
+    assert!(
+        retry_req
+            .messages
+            .iter()
+            .any(|m| m.content.contains("earlier tool output truncated to fit context window")),
+        "older 40 KB tool output must be compacted on retry"
+    );
+
+    // 2. FallbackClient composite error (primary `HTTP 502`, fallback `HTTP 400` structured overflow) recovers,
+    //    and a loose `HTTP 400` with no counts, not tight, and no bulky tools fails fast without appending CUT_OFF_NOTE.
+    let client2 = Arc::new(Scripted {
+        steps: Mutex::new(VecDeque::from([
+            StepOut::Err(
+                "the model endpoint returned HTTP 502: Bad Gateway; fallback `auto-backup` rejected the request (the model endpoint returned HTTP 400: This model's maximum context length is 32768 tokens, and this request is 40460 tokens (32268 in the prompt, 8192 for the completion).)",
+            ),
+            StepOut::Say("composite-fallback-recovered"),
+            StepOut::Err("the model endpoint returned HTTP 400: maximum context length exceeded"),
+        ])),
+        requests: Mutex::new(Vec::new()),
+    });
+    let agent2 = Agent::new(AgentDeps {
+        config,
+        store: store.clone(),
+        models: Arc::new(FixedMgr {
+            client: client2.clone(),
+            ctx: 65_536,
+        }),
+        core_tools: vec![],
+        deferred: vec![],
+        skills: Skills::new(&[]),
+        approver: Arc::new(FakeApprover::default()),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    let (tx_c, _rx_c) = mpsc::channel(16);
+    let Reply::Turn { text: c_text, .. } = agent2
+        .run_turn(
+            PromptParams {
+                session: None,
+                text: "hello composite".into(),
+                ..Default::default()
+            },
+            tx_c,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected composite recovery");
+    };
+    assert_eq!(c_text, "composite-fallback-recovered");
+    assert_eq!(client2.requests.lock().unwrap()[1].max_tokens, Some(468));
+
+    let (tx_f, _rx_f) = mpsc::channel(16);
+    let _ = agent2
+        .run_turn(
+            PromptParams {
+                session: None,
+                text: "short prompt".into(),
+                ..Default::default()
+            },
+            tx_f,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        client2.requests.lock().unwrap().len(),
+        3,
+        "unrecoverable loose HTTP 400 with no counts/tools/tightness must fail fast in 1 request without CUT_OFF_NOTE retries"
+    );
+}

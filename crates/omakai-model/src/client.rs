@@ -924,9 +924,13 @@ impl ModelClient for OpenAiClient {
             retry_stop: &self.retry_stop,
         };
         match pool.ensure_snapshot(false, &ctx).await {
-            Ok((snap, _)) => {
+            Ok((snap, refreshed)) => {
                 let mut state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
-                state.warm_backoff_until = None;
+                if refreshed {
+                    state.warm_backoff_until = None;
+                } else if snap.fetched_at.elapsed() >= crate::auto_models::AUTO_MODELS_TTL {
+                    state.warm_backoff_until = Some(Instant::now() + WARM_FAILURE_COOLDOWN);
+                }
                 state.sync_warm_resolved(
                     &snap,
                     &self.prefer_models,

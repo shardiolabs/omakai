@@ -927,7 +927,9 @@ impl Agent {
                     cut_off_recoveries += 1;
                     let err_text = format!("{e:#}");
                     if is_pre_gen_context_overflow(&err_text) {
-                        let (parsed_ctx, parsed_prompt) = parse_server_context_overflow(&err_text);
+                        let prev_context_tokens = context_tokens;
+                        let (parsed_ctx, parsed_prompt) =
+                            parse_server_context_overflow(final_leg_error_segment(&err_text));
                         if let Some(server_ctx) = parsed_ctx.filter(|&c| c > 0) {
                             let current_id = client
                                 .resolved_model_for(Some(&session.id))
@@ -941,8 +943,9 @@ impl Agent {
                             server_ctx_ceiling = Some((current_id, clamped_ceil));
                             context_tokens = context_tokens.min(clamped_ceil);
                         }
+                        let context_lowered = context_tokens < prev_context_tokens;
                         let tight = window_is_tight(&history, fixed_bytes, context_tokens, cuts);
-                        let can_compact = tight || has_compactable_in_turn_tools(&history);
+                        let has_compactable = has_compactable_in_turn_tools(&history);
                         if let Some(prompt_toks) = parsed_prompt {
                             if prompt_toks.saturating_add(MIN_CLAMPED_COMPLETION_TOKENS) <= context_tokens {
                                 exact_server_prompt_tokens = Some(prompt_toks);
@@ -961,9 +964,9 @@ impl Agent {
                             );
                             continue;
                         }
-                        if parsed_ctx.is_some() || can_compact {
-                            make_room = true;
-                            force_in_turn_compact = true;
+                        if context_lowered || tight || has_compactable {
+                            make_room = tight;
+                            force_in_turn_compact = has_compactable || tight;
                             tracing::warn!(
                                 session = %session.id,
                                 step,
@@ -973,6 +976,8 @@ impl Agent {
                             );
                             continue;
                         }
+                        self.close_open_turn(&session.id, &history, FAILED_NOTE);
+                        return Err(e.context(format!("The model call failed (step {} of this turn)", step + 1)));
                     }
                     tracing::warn!(session = %session.id, step, attempt = cut_off_recoveries, "the model's answer did not fit; trying again: {err_text}");
                     make_room = window_is_tight(&history, fixed_bytes, context_tokens, cuts);
@@ -3047,36 +3052,39 @@ fn has_gateway_timeout_or_rate_status(lower: &str) -> bool {
         .any(|code| lower.contains(code))
 }
 
+fn final_leg_error_segment(raw: &str) -> &str {
+    raw.rsplit("; fallback ").next().unwrap_or(raw)
+}
+
 /// True when a model call failed for want of room: the server could not read a tool call
 /// the model had not finished writing (llama.cpp says so in these words when the answer
 /// hits the token limit or the end of the window in the middle of the arguments), or it
 /// refused a prompt that no longer fits the window.
 fn is_cut_off_call(error: &anyhow::Error) -> bool {
     let raw = format!("{error:#}");
-    let lower = raw.to_ascii_lowercase();
+    let seg = final_leg_error_segment(&raw);
+    let lower = seg.to_ascii_lowercase();
     if has_go_context_timeout_or_cancel(&lower) {
         return false;
     }
     if is_truncated_tool_call_error(&lower) {
         return true;
     }
-    if has_gateway_timeout_or_rate_status(&lower) {
-        return false;
-    }
-    is_pre_gen_context_overflow(&raw)
+    is_pre_gen_context_overflow(seg)
 }
 
 fn is_pre_gen_context_overflow(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    if is_truncated_tool_call_error(&lower)
-        || has_go_context_timeout_or_cancel(&lower)
-        || has_gateway_timeout_or_rate_status(&lower)
-    {
+    let seg = final_leg_error_segment(raw);
+    let lower = seg.to_ascii_lowercase();
+    if is_truncated_tool_call_error(&lower) || has_go_context_timeout_or_cancel(&lower) {
         return false;
     }
-    let (parsed_ctx, parsed_prompt) = parse_server_context_overflow(raw);
+    let (parsed_ctx, parsed_prompt) = parse_server_context_overflow(seg);
     if parsed_ctx.is_some() || parsed_prompt.is_some() {
         return true;
+    }
+    if has_gateway_timeout_or_rate_status(&lower) {
+        return false;
     }
     let is_client_rejection_status = lower.contains("http 400")
         || lower.contains("http 413")

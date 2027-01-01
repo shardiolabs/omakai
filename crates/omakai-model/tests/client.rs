@@ -2111,9 +2111,14 @@ async fn auto_model_learns_runtime_context_ceiling_per_session_context_and_stale
             400,
             r#"{"error":{"message":"This model's maximum context length is 32,768 tokens, and this request is 40,460 tokens (32,268 in the prompt, 8,192 for the completion)."}}"#,
         ),
-        // Expired snapshot refresh returns 503 -> falls back to stale cached snapshot and still serves!
+        // 1st expired refresh (`warm_auto()`) returns 503 -> stale fallback + arms 10s warm backoff.
+        Resp::json(503, r#"{"error":{"message":"catalog temporarily down"}}"#),
+        // 2nd expired refresh (`run_model_client`) returns 503 -> stale fallback -> serves chat!
         Resp::json(503, r#"{"error":{"message":"catalog temporarily down"}}"#),
         Resp::sse(&[&text_chunk("retry-with-clamped-max-tokens"), STOP, DONE]),
+        // 3rd expired refresh returns fresh 200 OK overstating 65536 -> `apply_ceilings_to_snapshot` keeps 32768!
+        Resp::json(200, single_overstated),
+        Resp::sse(&[&text_chunk("fresh-refresh-kept-ceiling"), STOP, DONE]),
     ])
     .await;
 
@@ -2131,13 +2136,35 @@ async fn auto_model_learns_runtime_context_ceiling_per_session_context_and_stale
         "HTTP 400 runtime ceiling must clamp overstated /models 65536 down to 32768"
     );
 
-    // Expire snapshot past 60s TTL; next call hits 503 on GET /v1/models, falls back to stale cached snapshot, and succeeds!
+    // Expire snapshot past 60s TTL; warm_auto() hits 503 on GET /v1/models, falls back to stale snapshot, AND sets 10s warm backoff!
     single_client.expire_auto_snapshot_for_test(Duration::from_secs(120));
-    let (ok_after_stale, _) = run_model_client(&single_client, s_req, CancellationToken::new()).await;
+    let before_warm = fake_single.headers.lock().unwrap().len();
+    single_client.warm_auto().await;
+    single_client.warm_auto().await;
+    assert_eq!(
+        fake_single.headers.lock().unwrap().len(),
+        before_warm + 1,
+        "stale-snapshot fallback in warm_auto() must still arm the 10s negative-cache backoff"
+    );
+    let (ok_after_stale, _) = run_model_client(&single_client, s_req.clone(), CancellationToken::new()).await;
     assert_eq!(ok_after_stale.unwrap().message.content, "retry-with-clamped-max-tokens");
     assert_eq!(
         single_client.resolved_model_for(Some("sess-local")),
         Some(("local.gguf".into(), Some(32768)))
+    );
+
+    // Expire again and serve a fresh 200 OK `/models` that overstates 65536 -> learned 32768 ceiling must survive!
+    single_client.expire_auto_snapshot_for_test(Duration::from_secs(120));
+    let (ok_after_fresh, _) = run_model_client(&single_client, s_req, CancellationToken::new()).await;
+    assert_eq!(ok_after_fresh.unwrap().message.content, "fresh-refresh-kept-ceiling");
+    assert_eq!(
+        single_client.resolved_model_for(Some("sess-local")),
+        Some(("local.gguf".into(), Some(32768)))
+    );
+    assert_eq!(
+        single_client.resolved_model_for(Some("other-session")),
+        Some(("local.gguf".into(), Some(32768))),
+        "apply_ceilings_to_snapshot must clamp candidates in newly fetched 200 OK /models snapshots"
     );
 }
 
