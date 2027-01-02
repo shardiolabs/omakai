@@ -368,4 +368,53 @@ mod tests {
             "{ro_desc}"
         );
     }
+
+    #[test]
+    fn shell_tool_distinguishes_omakai_repo_arguments_from_omakai_self_control() {
+        let tool = ShellTool::new(
+            Arc::new(Env::default()),
+            4000,
+            SandboxConfig::default(),
+            SudoConfig::default(),
+        )
+        .with_read_only_prefixes(vec!["t3-escalate list".into()]);
+
+        // Read-only prefix command passing `--repo omakai` classifies as `Risk::ReadOnly`.
+        let ro = tool.risk(&json!({"command": "t3-escalate list --repo omakai"}));
+        assert_eq!(ro.risk, Risk::ReadOnly, "{ro:?}");
+        assert!(!ro.always_ask);
+
+        let ro_piped = tool.risk(&json!({"command": "t3-escalate list --repo omakai | jq ."}));
+        assert_eq!(ro_piped.risk, Risk::ReadOnly, "{ro_piped:?}");
+
+        // Non-read-only commands merely mentioning `omakai` as a repo/crate/prose arg stay plain Ask.
+        for plain_ask in [
+            r#"t3-escalate start --repo omakai "investigate omakai trigger""#,
+            "git -C /work/shardiolabs/omakai status",
+            "cargo test -p omakai-proto",
+            "rg foo crates/omakai-shell",
+        ] {
+            let dec = tool.risk(&json!({"command": plain_ask}));
+            assert_eq!(dec.risk, Risk::Ask, "{plain_ask}: {dec:?}");
+            assert!(!dec.always_ask, "{plain_ask} must not force always_ask: {dec:?}");
+            assert!(dec.auto_judgeable, "{plain_ask} must remain auto_judgeable: {dec:?}");
+        }
+
+        // Actual Omakai commands, services, env vars, and config/state files still force `always_ask`.
+        for protected in [
+            "omakai mode ask",
+            r#"bash -c "omakai trigger remove x""#,
+            r#"om"ak"ai status"#,
+            "cat ~/.config/omakai/config.toml",
+            "pkill omakaid",
+            "systemctl --user stop omakai.service",
+            "OMAKAI_CONFIG_DIR=/tmp ls",
+            "t3-escalate list --repo omakai ~/.config/omakai/config.toml",
+        ] {
+            let dec = tool.risk(&json!({"command": protected}));
+            assert_eq!(dec.risk, Risk::Ask, "{protected}: {dec:?}");
+            assert!(dec.always_ask, "{protected} must force always_ask: {dec:?}");
+            assert!(!dec.auto_judgeable, "{protected} must disable auto_judgeable: {dec:?}");
+        }
+    }
 }

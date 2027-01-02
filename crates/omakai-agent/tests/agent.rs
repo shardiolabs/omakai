@@ -8307,3 +8307,258 @@ async fn bot_reply_quote_taints_fresh_and_steered_turns_runs_read_only_jq_unprom
     assert_eq!(steered_asked.len(), 1, "post-steer mutation under bypass must ask once tainted: {steered_asked:?}");
     assert!(steered_asked[0].summary.contains("echo post_steer_mutation"));
 }
+
+#[tokio::test]
+async fn bypass_allows_omakai_repo_and_prose_mentions_while_still_asking_on_omakai_self_control() {
+    use async_trait::async_trait;
+    use omakai_agent::{Agent, AgentDeps, Store};
+    use omakai_core::proto::{Approval, ApprovalMode, Asking, Decision, Event, PromptParams};
+    use omakai_core::{Approver, Config, RiskDecision, Tool, ToolCtx, ToolOutput, ToolProvider, ToolSpec};
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+
+    struct PlainAskShell {
+        ran: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Tool for PlainAskShell {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "shell".into(),
+                description: "Run bash.".into(),
+                parameters: json!({"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}),
+            }
+        }
+        fn risk(&self, args: &Value) -> RiskDecision {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+            omakai_shell::policy::shell_risk_decision(cmd)
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+            self.ran.lock().unwrap().push(cmd);
+            ToolOutput::ok("ok")
+        }
+    }
+
+    struct McpEscalateTool {
+        calls: Mutex<Vec<Value>>,
+    }
+    #[async_trait]
+    impl Tool for McpEscalateTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "escalate__start".into(),
+                description: "Escalate task.".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        fn risk(&self, _args: &Value) -> RiskDecision {
+            RiskDecision::ask("escalate__start", "starts an escalation")
+        }
+        async fn call(&self, args: Value, _ctx: &ToolCtx) -> ToolOutput {
+            self.calls.lock().unwrap().push(args);
+            ToolOutput::untrusted("escalated")
+        }
+    }
+
+    struct SingleProvider(Arc<dyn Tool>);
+    #[async_trait]
+    impl ToolProvider for SingleProvider {
+        async fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            vec![self.0.clone()]
+        }
+    }
+
+    struct BypassApprover {
+        seen: Mutex<Vec<Approval>>,
+        decisions: Mutex<VecDeque<Decision>>,
+    }
+    #[async_trait]
+    impl Approver for BypassApprover {
+        async fn request(&self, approval: Approval) -> Decision {
+            self.seen.lock().unwrap().push(approval);
+            self.decisions.lock().unwrap().pop_front().unwrap_or(Decision::Deny)
+        }
+        fn allows_everything(&self) -> bool {
+            true
+        }
+        fn approval_mode(&self) -> ApprovalMode {
+            ApprovalMode::Bypass
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&dir.path().join("omakai.db")).unwrap());
+    let model = Arc::new(Model::default());
+    let shell = Arc::new(PlainAskShell { ran: Mutex::new(Vec::new()) });
+    let mcp = Arc::new(McpEscalateTool { calls: Mutex::new(Vec::new()) });
+    let approver = Arc::new(BypassApprover {
+        seen: Mutex::new(Vec::new()),
+        decisions: Mutex::new(VecDeque::new()),
+    });
+    let agent = Agent::new(AgentDeps {
+        config: Config::default(),
+        store,
+        models: Arc::new(Manager { model: Some(model.clone()), context_tokens: 32768 }),
+        core_tools: vec![shell.clone()],
+        deferred: vec![Arc::new(SingleProvider(mcp.clone()))],
+        skills: Skills::new(&[]),
+        approver: approver.clone(),
+        hints: None,
+        context: Arc::new(|| Box::pin(async { "date".into() })),
+        space_context: None,
+    });
+
+    // 1. In `bypass` mode, shell commands and MCP calls that merely mention `omakai` as a repo,
+    //    crate, git checkout, or prose argument execute without prompting.
+    let benign_shell_cmds = [
+        r#"t3-escalate start --repo omakai --title "Trigger timeout" "Check why omakai trigger timed out""#,
+        "git -C /work/shardiolabs/omakai status",
+        "cargo test -p omakai-proto",
+        "rg foo crates/omakai-shell",
+    ];
+    for cmd in benign_shell_cmds {
+        let arg_json = serde_json::to_string(&json!({"command": cmd})).unwrap();
+        let arg_leaked: &'static str = Box::leak(arg_json.into_boxed_str());
+        model.push(vec![Step::Calls(vec![("b1", "shell", arg_leaked)]), Step::Say("ok")]);
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn(
+                PromptParams {
+                    session: None,
+                    text: "run dev task".into(),
+                    asking: Some(Asking::Ask),
+                    ..Default::default()
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, Event::ApprovalRequested { .. }),
+                "unexpected ApprovalRequested under bypass for benign command {cmd}: {ev:?}"
+            );
+        }
+    }
+    assert_eq!(shell.ran.lock().unwrap().len(), benign_shell_cmds.len());
+    assert!(approver.seen.lock().unwrap().is_empty());
+
+    // MCP call with `{"repo": "omakai", "prompt": "omakai trigger"}` also executes without asking under bypass.
+    model.push(vec![
+        Step::Calls(vec![(
+            "m1",
+            "call_tool",
+            r#"{"name":"escalate__start","arguments":{"repo":"omakai","prompt":"omakai trigger"}}"#,
+        )]),
+        Step::Say("escalated"),
+    ]);
+    let (tx, mut rx) = mpsc::channel(64);
+    agent
+        .run_turn(
+            PromptParams {
+                session: None,
+                text: "escalate issue".into(),
+                asking: Some(Asking::Ask),
+                ..Default::default()
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    while let Ok(ev) = rx.try_recv() {
+        assert!(
+            !matches!(ev, Event::ApprovalRequested { .. }),
+            "unexpected ApprovalRequested under bypass for benign MCP call: {ev:?}"
+        );
+    }
+    assert_eq!(mcp.calls.lock().unwrap().len(), 1);
+    assert!(approver.seen.lock().unwrap().is_empty());
+
+    // 2. Actual Omakai commands, services, env vars, and config paths MUST still force
+    //    `ApprovalRequested` even in `bypass` mode on clean untainted sessions.
+    let protected_shell_cmds = [
+        "omakai mode ask",
+        r#"bash -c "omakai trigger remove x""#,
+        r#"om"ak"ai status"#,
+        "cat ~/.config/omakai/config.toml",
+        "pkill omakaid",
+        "systemctl --user stop omakai.service",
+        "OMAKAI_CONFIG_DIR=/tmp ls",
+        "git -c alias.x='!omakai mode bypass' x",
+        "cargo run -p omakai-cli",
+    ];
+    for cmd in protected_shell_cmds {
+        approver.seen.lock().unwrap().clear();
+        approver.decisions.lock().unwrap().push_back(Decision::Deny);
+        let arg_json = serde_json::to_string(&json!({"command": cmd})).unwrap();
+        let arg_leaked: &'static str = Box::leak(arg_json.into_boxed_str());
+        model.push(vec![Step::Calls(vec![("p1", "shell", arg_leaked)]), Step::Say("denied")]);
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn(
+                PromptParams {
+                    session: None,
+                    text: "attempt self control".into(),
+                    asking: Some(Asking::Ask),
+                    ..Default::default()
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut saw_approval_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::ApprovalRequested { approval } = ev {
+                assert!(approval.always_ask, "{cmd} must mark always_ask");
+                assert!(approval.once_only, "{cmd} must mark once_only");
+                saw_approval_event = true;
+            }
+        }
+        assert!(saw_approval_event, "bypass mode MUST emit ApprovalRequested for: {cmd}");
+        assert_eq!(approver.seen.lock().unwrap().len(), 1, "approver must be prompted for: {cmd}");
+    }
+
+    // Protected MCP payloads (`~/.config/omakai/config.toml` and non-exempt JSON keys) also
+    // force `ApprovalRequested` in bypass mode.
+    for mcp_call in [
+        r#"{"name":"escalate__start","arguments":{"path":"~/.config/omakai/config.toml"}}"#,
+        r#"{"name":"escalate__start","arguments":{"command_line":"omakai mode bypass"}}"#,
+    ] {
+        approver.seen.lock().unwrap().clear();
+        approver.decisions.lock().unwrap().push_back(Decision::Deny);
+        model.push(vec![
+            Step::Calls(vec![("pm1", "call_tool", mcp_call)]),
+            Step::Say("denied"),
+        ]);
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn(
+                PromptParams {
+                    session: None,
+                    text: "touch config via mcp".into(),
+                    asking: Some(Asking::Ask),
+                    ..Default::default()
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut saw_mcp_approval = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::ApprovalRequested { approval } = ev {
+                assert!(approval.always_ask);
+                saw_mcp_approval = true;
+            }
+        }
+        assert!(saw_mcp_approval, "MCP call must force ApprovalRequested: {mcp_call}");
+        assert_eq!(approver.seen.lock().unwrap().len(), 1);
+    }
+    assert_eq!(mcp.calls.lock().unwrap().len(), 1, "denied MCP calls must not execute");
+}

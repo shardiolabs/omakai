@@ -229,9 +229,10 @@ pub trait Approver: Send + Sync {
     }
 }
 
-/// True when `text` (a command line, a tool's arguments) names Omakai's own command or
-/// its config, state, data or runtime directory. Such a call can change who approves the
-/// next one, so `auto` mode never lets the decision model answer it. A mention is enough.
+/// True when `text` (a command line, typed text, or serialized JSON tool arguments)
+/// invokes or targets Omakai's own CLI, daemon, root helper, systemd units, `OMAKAI_*`
+/// environment variables, or config, state, data, cache, or runtime directories.
+/// Ordinary repository, crate, path, or prose mentions return `false`.
 pub fn names_omakai(text: &str) -> bool {
     use omakai_proto::paths;
     let dirs = [paths::config_dir(), paths::state_dir(), paths::data_dir(), paths::runtime_dir()];
@@ -240,28 +241,23 @@ pub fn names_omakai(text: &str) -> bool {
 
 /// [`names_omakai`] for the given directories, so it can be checked without the environment.
 pub fn names_omakai_in(text: &str, dirs: &[std::path::PathBuf], home: &std::path::Path) -> bool {
-    // Quotes and backslashes do not change what a shell runs (`om"ak"ai`), so they are
-    // dropped before looking; names are compared without case, which only asks more often.
-    let plain: String = text.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect::<String>().to_lowercase();
-    if plain.contains("omakai") {
-        return true;
-    }
-    // The directories as they are on this machine, for when an `OMAKAI_*_DIR` moved them
-    // somewhere that does not carry the name: written out, or from the home directory.
-    let home = home.to_string_lossy().to_lowercase();
-    let home = home.trim_end_matches('/');
-    dirs.iter().any(|dir| {
-        let full = dir.to_string_lossy().to_lowercase();
-        let full = full.trim_end_matches('/');
-        if full.is_empty() {
-            return false;
-        }
-        plain.contains(full)
-            || full
-                .strip_prefix(home)
-                .filter(|rest| !home.is_empty() && rest.starts_with('/'))
-                .is_some_and(|rest| ["~", "$home", "${home}"].iter().any(|h| plain.contains(&format!("{h}{rest}"))))
-    })
+    crate::names_omakai::check_names_omakai_in(text, dirs, home)
+}
+
+/// Like [`names_omakai`], always parsing `command` as a shell command string (never JSON).
+pub fn names_omakai_command(command: &str) -> bool {
+    use omakai_proto::paths;
+    let dirs = [paths::config_dir(), paths::state_dir(), paths::data_dir(), paths::runtime_dir()];
+    names_omakai_command_in(command, &dirs, &paths::home_dir())
+}
+
+/// [`names_omakai_command`] for the given directories.
+pub fn names_omakai_command_in(
+    command: &str,
+    dirs: &[std::path::PathBuf],
+    home: &std::path::Path,
+) -> bool {
+    crate::names_omakai::check_names_omakai_command_in(command, dirs, home)
 }
 
 /// Context sent to an [`ApprovalJudge`] in `auto` mode to decide whether a `Risk::Ask`
