@@ -11,10 +11,9 @@
 //!    - Exemption A (`names_omakai_in` only): `{"command": "<cmd>"}` delegated to Exemption B,
 //!      or flat metadata/escalation JSON objects whose keys all belong to a small closed set
 //!      and whose scalar values passed Step 1.
-//!    - Exemption B: single-line, expansion-free, metacharacter-free static pipelines of
-//!      non-executing tools (`t3-escalate`, non-`run`/`install` `cargo`/`rustc`/`rustup`,
-//!      read-only `git` subcommands without `-c`/`--config`/`alias.`/`=`, `rg`/`grep` outside
-//!      config/system dirs, and pure stdin filters after `|`).
+//!    - Exemption B: single-line, expansion-free, metacharacter-free static pipelines where
+//!      every stage matches a strict positive-only subcommand and flag allowlist (`t3-escalate`,
+//!      `cargo`, `git`, `rg`/`grep`, and pure stdin-only pipe filters after `|`).
 
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use std::collections::BTreeMap;
@@ -42,6 +41,64 @@ const ALLOWED_METADATA_JSON_KEYS: &[&str] = &[
     "watch",
 ];
 
+const ALLOWED_T3_ESCALATE_SUBCOMMANDS: &[&str] = &[
+    "start",
+    "council",
+    "send",
+    "status",
+    "list",
+    "default",
+    "--help",
+    "-h",
+];
+
+const ALLOWED_T3_ESCALATE_FLAGS: &[&str] = &[
+    "--repo",
+    "--title",
+    "--harness",
+    "--model",
+    "--effort",
+    "--branch",
+    "--readonly",
+    "--watch",
+    "--no-watch",
+    "--limit",
+    "--messages",
+    "--reset",
+    "--help",
+    "-h",
+];
+
+const ALLOWED_CARGO_SUBCOMMANDS: &[&str] = &[
+    "check",
+    "clippy",
+    "test",
+    "build",
+    "fmt",
+    "metadata",
+    "tree",
+    "doc",
+];
+
+const ALLOWED_CARGO_BOOL_FLAGS: &[&str] = &[
+    "--workspace",
+    "--all-targets",
+    "--lib",
+    "--bins",
+    "--tests",
+    "--benches",
+    "--examples",
+    "--locked",
+    "--offline",
+    "--frozen",
+    "--release",
+    "-q",
+    "--quiet",
+    "-v",
+    "--verbose",
+    "--no-fail-fast",
+];
+
 const ALLOWED_GIT_SUBCOMMANDS: &[&str] = &[
     "status",
     "diff",
@@ -50,30 +107,58 @@ const ALLOWED_GIT_SUBCOMMANDS: &[&str] = &[
     "branch",
     "rev-parse",
     "ls-files",
-    "blame",
-    "grep",
-    "worktree",
-    "fetch",
 ];
 
-const ALLOWED_CARGO_SUBCOMMANDS: &[&str] = &[
-    "test",
-    "t",
-    "check",
-    "c",
-    "clippy",
-    "build",
-    "b",
-    "bench",
-    "doc",
-    "metadata",
-    "tree",
-    "fmt",
-    "clean",
-    "locate-project",
-    "verify-project",
-    "pkgid",
-    "version",
+const ALLOWED_GIT_BOOL_FLAGS: &[&str] = &[
+    "-s",
+    "-b",
+    "-sb",
+    "--short",
+    "--porcelain",
+    "--stat",
+    "--numstat",
+    "--name-only",
+    "--name-status",
+    "--oneline",
+    "-a",
+    "--all",
+    "--cached",
+    "--staged",
+    "--abbrev-ref",
+    "--verify",
+    "--show-toplevel",
+];
+
+const ALLOWED_RG_GREP_BOOL_FLAGS: &[&str] = &[
+    "-n",
+    "-i",
+    "-l",
+    "-c",
+    "-w",
+    "-F",
+    "-v",
+    "-r",
+    "-R",
+    "-E",
+    "-H",
+    "-h",
+    "-q",
+    "--hidden",
+    "--no-heading",
+    "--color=never",
+];
+
+const ALLOWED_JQ_BOOL_FLAGS: &[&str] = &[
+    "-r",
+    "-c",
+    "-e",
+    "-s",
+    "-S",
+    "-M",
+    "-j",
+    "-a",
+    "--raw-output",
+    "--compact-output",
 ];
 
 const FORBIDDEN_SEARCH_PATH_FRAGMENTS: &[&str] = &[
@@ -136,19 +221,26 @@ const fn is_ident_char(c: char) -> bool {
 struct NormalizedViews {
     /// Quote/backslash/`\<LF>`-stripped, case-preserving (for `OMAKAI_<UPPER>` env checks).
     unquoted: String,
-    /// Lowercase of `unquoted`, with repeated `/` and `/./` collapsed.
+    /// Lowercase of `unquoted`, with `[c]` globs, repeated `/`, and `/./` collapsed in O(N).
     plain: String,
     /// Present only when `text` contains `\x`, `\u`, `\U`, or octal `\0..7` escapes.
     decoded_plain: Option<String>,
 }
 
+/// Strictly single-pass `O(N)` path normalizer: collapses single-char bracket globs (`[o]` -> `o`),
+/// consecutive slashes (`//` -> `/`), and `.` path segments (`/./` -> `/`, `././` -> `./`)
+/// without any `find` + `replace_range` shifting loops.
 fn collapse_slashes_and_dot(s: &str) -> String {
-    if !s.contains("//") && !s.contains("/./") && !s.starts_with("././") && !s.contains('[') {
+    let has_bracket = s.contains('[');
+    let has_slash = s.contains('/');
+    if !has_bracket && !has_slash {
         return s.to_string();
     }
-    let mut deglobbed = String::with_capacity(s.len());
-    if s.contains('[') {
+
+    let deglobbed_buf: Vec<u8>;
+    let src: &[u8] = if has_bracket {
         let bytes = s.as_bytes();
+        let mut buf = Vec::with_capacity(bytes.len());
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i] == b'['
@@ -156,43 +248,45 @@ fn collapse_slashes_and_dot(s: &str) -> String {
                 && let Some(&mid) = bytes.get(i + 1)
                 && (mid.is_ascii_alphanumeric() || matches!(mid, b'_' | b'-' | b'.'))
             {
-                deglobbed.push(mid as char);
+                buf.push(mid);
                 i += 3;
                 continue;
             }
-            let ch = s[i..].chars().next().unwrap_or('\0');
-            deglobbed.push(ch);
-            i += ch.len_utf8();
+            buf.push(bytes[i]);
+            i += 1;
         }
+        deglobbed_buf = buf;
+        &deglobbed_buf
     } else {
-        deglobbed.push_str(s);
+        s.as_bytes()
+    };
+
+    if !has_slash {
+        return String::from_utf8(src.to_vec()).unwrap_or_default();
     }
 
-    let mut out = if deglobbed.contains("//") {
-        let mut collapsed = String::with_capacity(deglobbed.len());
-        let mut prev_slash = false;
-        for ch in deglobbed.chars() {
-            if ch == '/' {
-                if !prev_slash {
-                    collapsed.push('/');
-                    prev_slash = true;
+    let mut out = Vec::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < src.len() {
+        if src[i] == b'/' {
+            out.push(b'/');
+            i += 1;
+            // Advance past any chained `/` or `./` segments in a single forward scan.
+            while i < src.len() {
+                if src[i] == b'/' {
+                    i += 1;
+                } else if src[i] == b'.' && src.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                } else {
+                    break;
                 }
-            } else {
-                collapsed.push(ch);
-                prev_slash = false;
             }
+        } else {
+            out.push(src[i]);
+            i += 1;
         }
-        collapsed
-    } else {
-        deglobbed
-    };
-    while let Some(pos) = out.find("/./") {
-        out.replace_range(pos..pos + 3, "/");
     }
-    while out.starts_with("././") {
-        out.replace_range(0..2, "");
-    }
-    out
+    String::from_utf8(out).unwrap_or_default()
 }
 
 fn has_encoded_escape(text: &str) -> bool {
@@ -501,7 +595,7 @@ fn classify_unconditional(
 }
 
 // ---------------------------------------------------------------------------
-// Exemption B: Single-pass O(N) static pipeline tokenizer & closed allowlist
+// Exemption B: Single-pass O(N) static pipeline tokenizer & positive allowlists
 // ---------------------------------------------------------------------------
 
 fn tokenize_static_pipeline(cmd: &str) -> Option<Vec<Vec<String>>> {
@@ -638,171 +732,188 @@ fn has_forbidden_search_path(args: &[String]) -> bool {
     })
 }
 
-fn short_cluster_has_any(arg: &str, letters: &str) -> bool {
+fn is_ascii_digits(s: &str) -> bool {
+    (1..=9).contains(&s.len()) && s.chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_signed_ascii_digits(s: &str) -> bool {
+    is_ascii_digits(s.strip_prefix(['+', '-']).unwrap_or(s))
+}
+
+fn is_short_cluster_of(arg: &str, allowed_letters: &str) -> bool {
     arg.strip_prefix('-')
-        .filter(|s| !s.is_empty() && !s.starts_with('-'))
-        .is_some_and(|cluster| cluster.chars().any(|c| letters.contains(c)))
+        .is_some_and(|s| !s.is_empty() && !s.starts_with('-') && s.chars().all(|c| allowed_letters.contains(c)))
+}
+
+fn is_safe_t3_escalate_stage(words: &[String]) -> bool {
+    let Some(subcmd) = words.get(1).map(String::as_str) else {
+        return false;
+    };
+    if !ALLOWED_T3_ESCALATE_SUBCOMMANDS.contains(&subcmd) {
+        return false;
+    }
+    let mut after_double_dash = false;
+    for arg in &words[2..] {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') && !ALLOWED_T3_ESCALATE_FLAGS.contains(&arg.as_str()) {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_safe_cargo_stage(words: &[String]) -> bool {
-    if has_forbidden_search_path(&words[1..]) {
+    if has_forbidden_search_path(&words[1..]) || words[1..].iter().any(|w| w == "--") {
         return false;
     }
     let mut i = 1usize;
-    if words.get(i).is_some_and(|w| w.starts_with('+')) {
-        i += 1;
-    }
-    let mut subcmd: Option<&str> = None;
-    while i < words.len() {
-        let arg = words[i].as_str();
-        if arg == "--" {
-            break;
-        }
-        if arg.starts_with("--config") || arg.starts_with("-Z") {
+    if let Some(tc) = words.get(1).and_then(|w| w.strip_prefix('+')) {
+        if tc.is_empty() || !tc.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')) {
             return false;
         }
-        if subcmd.is_none() {
-            if matches!(arg, "--manifest-path" | "--target-dir" | "--color") {
-                if i + 1 >= words.len() {
-                    return false;
-                }
-                i += 2;
-                continue;
-            }
-            if arg.starts_with("--manifest-path=")
-                || arg.starts_with("--target-dir=")
-                || arg.starts_with("--color=")
-                || matches!(
-                    arg,
-                    "--locked"
-                        | "--frozen"
-                        | "--offline"
-                        | "-q"
-                        | "--quiet"
-                        | "-v"
-                        | "--verbose"
-                        | "--release"
-                )
-            {
-                i += 1;
-                continue;
-            }
-            if arg.starts_with('-') {
-                return false;
-            }
-            subcmd = Some(arg);
-        }
-        i += 1;
+        i = 2;
     }
-    subcmd.is_some_and(|s| ALLOWED_CARGO_SUBCOMMANDS.contains(&s))
-}
-
-fn is_safe_rustc_or_rustup_stage(prog_base: &str, words: &[String]) -> bool {
-    if has_forbidden_search_path(&words[1..]) {
-        return false;
-    }
-    let mut i = 1usize;
-    if prog_base == "rustup" && words.get(i).is_some_and(|w| w.starts_with('+')) {
-        i += 1;
-    }
-    let mut first_non_flag: Option<&str> = None;
+    let mut saw_subcmd = false;
     while i < words.len() {
         let arg = words[i].as_str();
-        let low = arg.to_ascii_lowercase();
-        if prog_base == "rustc" {
-            if matches!(arg, "-C" | "--codegen") {
+        if arg.starts_with('-') {
+            if matches!(arg, "-p" | "--package" | "--manifest-path") {
                 let Some(val) = words.get(i + 1) else {
                     return false;
                 };
-                if val.to_ascii_lowercase().contains("linker") {
+                if val.is_empty() || val.starts_with('-') {
                     return false;
                 }
                 i += 2;
                 continue;
             }
-            if (low.starts_with("-c") || low.starts_with("--codegen")) && low.contains("linker") {
+            if !ALLOWED_CARGO_BOOL_FLAGS.contains(&arg) {
                 return false;
             }
+            i += 1;
+            continue;
         }
-        if first_non_flag.is_none() && !arg.starts_with('-') {
-            first_non_flag = Some(arg);
+        if !saw_subcmd {
+            if !ALLOWED_CARGO_SUBCOMMANDS.contains(&arg) {
+                return false;
+            }
+            saw_subcmd = true;
         }
         i += 1;
     }
-    !matches!(first_non_flag, Some("run" | "r" | "install"))
+    saw_subcmd
 }
 
 fn is_safe_git_stage(words: &[String]) -> bool {
     if has_forbidden_search_path(&words[1..]) {
         return false;
     }
-    for arg in &words[1..] {
-        let low = arg.to_ascii_lowercase();
-        if arg.starts_with("-c")
-            || arg.starts_with("-O")
-            || low.starts_with("--config")
-            || low.starts_with("--open-files-in-pager")
-            || low.starts_with("--upload-pack")
-            || low.starts_with("--receive-pack")
-            || low.starts_with("--exec")
-            || low == "--ext-diff"
-            || low.contains("alias.")
-            || arg.contains('=')
-        {
-            return false;
-        }
-    }
     let mut i = 1usize;
-    let mut subcmd: Option<&str> = None;
     while i < words.len() {
         let arg = words[i].as_str();
-        if matches!(arg, "-C" | "--git-dir" | "--work-tree" | "--namespace") {
-            if i + 1 >= words.len() {
+        if arg == "-C" {
+            let Some(dir) = words.get(i + 1) else {
+                return false;
+            };
+            if dir.is_empty() {
                 return false;
             }
             i += 2;
             continue;
         }
-        if matches!(
-            arg,
-            "--no-pager"
-                | "--bare"
-                | "-p"
-                | "--paginate"
-                | "--no-replace-objects"
-                | "--literal-pathspecs"
-                | "--no-optional-locks"
-        ) {
+        if arg == "--no-pager" {
             i += 1;
             continue;
         }
         if arg.starts_with('-') {
             return false;
         }
-        subcmd = Some(arg);
         break;
     }
-    subcmd.is_some_and(|s| ALLOWED_GIT_SUBCOMMANDS.contains(&s))
+    let Some(subcmd) = words.get(i).map(String::as_str) else {
+        return false;
+    };
+    if !ALLOWED_GIT_SUBCOMMANDS.contains(&subcmd) {
+        return false;
+    }
+    i += 1;
+
+    let mut after_double_dash = false;
+    while i < words.len() {
+        let arg = words[i].as_str();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            if matches!(arg, "-n" | "--max-count") {
+                if !words.get(i + 1).is_some_and(|v| is_ascii_digits(v)) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if !ALLOWED_GIT_BOOL_FLAGS.contains(&arg) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
 }
 
-fn is_safe_rg_or_grep_stage(prog_base: &str, words: &[String]) -> bool {
+fn is_safe_rg_or_grep_stage(words: &[String]) -> bool {
     if has_forbidden_search_path(&words[1..]) {
         return false;
     }
-    for arg in &words[1..] {
-        let low = arg.to_ascii_lowercase();
-        if prog_base == "rg" && (low == "--pre" || low.starts_with("--pre=")) {
-            return false;
+    let mut i = 1usize;
+    let mut after_double_dash = false;
+    while i < words.len() {
+        let arg = words[i].as_str();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
         }
-        if prog_base == "grep"
-            && (low == "-f"
-                || low.starts_with("--file")
-                || short_cluster_has_any(arg, "f"))
-        {
-            return false;
+        if !after_double_dash && arg.starts_with('-') {
+            if matches!(arg, "-C" | "-A" | "-B" | "-m") {
+                if !words.get(i + 1).is_some_and(|v| is_ascii_digits(v)) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if matches!(arg, "-e" | "-g" | "--glob" | "-t" | "--type") {
+                if i + 1 >= words.len() {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if !ALLOWED_RG_GREP_BOOL_FLAGS.contains(&arg) {
+                return false;
+            }
         }
+        i += 1;
     }
     true
+}
+
+fn is_sort_keydef(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_digit() || matches!(c, ',' | '.' | '-' | 'r' | 'n' | 'b' | 'f' | 'h' | 'V')
+        })
+}
+
+fn is_cut_range(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '-'))
+        && s.chars().any(|c| c.is_ascii_digit())
 }
 
 fn is_safe_pipe_filter_stage(prog_base: &str, words: &[String]) -> bool {
@@ -811,26 +922,144 @@ fn is_safe_pipe_filter_stage(prog_base: &str, words: &[String]) -> bool {
         return false;
     }
     match prog_base {
-        "jq" => !args.iter().any(|arg| {
-            let low = arg.to_ascii_lowercase();
-            matches!(
-                low.as_str(),
-                "-f" | "--from-file" | "--rawfile" | "--slurpfile" | "--argfile" | "-l"
-            ) || low.starts_with("--from-file=")
-                || short_cluster_has_any(arg, "fL")
-        }),
-        "sort" => !args.iter().any(|arg| {
-            let low = arg.to_ascii_lowercase();
-            low.starts_with("-o")
-                || low.starts_with("--output")
-                || low.starts_with("--compress-program")
-                || low.starts_with("--files0-from")
-                || short_cluster_has_any(arg, "o")
-        }),
-        "wc" => !args
-            .iter()
-            .any(|arg| arg.to_ascii_lowercase().starts_with("--files0-from")),
-        "head" | "tail" | "uniq" | "cut" | "tr" => true,
+        "head" | "tail" => {
+            let mut i = 0usize;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                if matches!(arg, "-n" | "-c") {
+                    if !args.get(i + 1).is_some_and(|v| is_signed_ascii_digits(v)) {
+                        return false;
+                    }
+                    i += 2;
+                } else if let Some(rest) = arg.strip_prefix("-n").or_else(|| arg.strip_prefix("-c"))
+                {
+                    if !is_signed_ascii_digits(rest) {
+                        return false;
+                    }
+                    i += 1;
+                } else if let Some(rest) = arg.strip_prefix('-') {
+                    if !is_ascii_digits(rest) {
+                        return false;
+                    }
+                    i += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+        "wc" => args.iter().all(|arg| is_short_cluster_of(arg, "lwcm")),
+        "sort" => {
+            let mut i = 0usize;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                if arg == "-k" {
+                    if !args.get(i + 1).is_some_and(|v| is_sort_keydef(v)) {
+                        return false;
+                    }
+                    i += 2;
+                } else if is_short_cluster_of(arg, "rnuhVfb") {
+                    i += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+        "uniq" => args.iter().all(|arg| is_short_cluster_of(arg, "cdui")),
+        "cut" => {
+            let mut i = 0usize;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                if arg == "-s" {
+                    i += 1;
+                } else if arg == "-d" {
+                    if !args.get(i + 1).is_some_and(|d| d.chars().count() <= 4) {
+                        return false;
+                    }
+                    i += 2;
+                } else if let Some(delim) = arg.strip_prefix("-d") {
+                    if delim.is_empty() || delim.chars().count() > 4 {
+                        return false;
+                    }
+                    i += 1;
+                } else if matches!(arg, "-f" | "-c" | "-b") {
+                    if !args.get(i + 1).is_some_and(|r| is_cut_range(r)) {
+                        return false;
+                    }
+                    i += 2;
+                } else if let Some(range) = arg
+                    .strip_prefix("-f")
+                    .or_else(|| arg.strip_prefix("-c"))
+                    .or_else(|| arg.strip_prefix("-b"))
+                {
+                    if !is_cut_range(range) {
+                        return false;
+                    }
+                    i += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+        "tr" => {
+            let mut i = 0usize;
+            let mut saw_d_or_s = false;
+            while i < args.len() && args[i].starts_with('-') {
+                let arg = args[i].as_str();
+                if !is_short_cluster_of(arg, "dsc") {
+                    return false;
+                }
+                if arg.contains(['d', 's']) {
+                    saw_d_or_s = true;
+                }
+                i += 1;
+            }
+            let sets = &args[i..];
+            if sets.iter().any(|s| s.starts_with('-')) {
+                return false;
+            }
+            if saw_d_or_s {
+                (1..=2).contains(&sets.len())
+            } else {
+                sets.len() == 2
+            }
+        }
+        "jq" => {
+            let mut i = 0usize;
+            let mut filters = 0usize;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                if arg == "--arg" {
+                    let (Some(var), Some(_val)) = (args.get(i + 1), args.get(i + 2)) else {
+                        return false;
+                    };
+                    if var.is_empty()
+                        || !var
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                        || !var.chars().all(is_ident_char)
+                    {
+                        return false;
+                    }
+                    i += 3;
+                } else if arg.starts_with('-') {
+                    if !ALLOWED_JQ_BOOL_FLAGS.contains(&arg) {
+                        return false;
+                    }
+                    i += 1;
+                } else {
+                    filters += 1;
+                    if filters > 1 {
+                        return false;
+                    }
+                    i += 1;
+                }
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -855,11 +1084,10 @@ fn is_safe_benign_command(cmd: &str) -> bool {
             return false;
         }
         let stage_ok = match prog_base.as_str() {
-            "t3-escalate" if stage_idx == 0 => true,
+            "t3-escalate" if stage_idx == 0 => is_safe_t3_escalate_stage(words),
             "cargo" if stage_idx == 0 => is_safe_cargo_stage(words),
-            "rustc" | "rustup" if stage_idx == 0 => is_safe_rustc_or_rustup_stage(&prog_base, words),
             "git" if stage_idx == 0 => is_safe_git_stage(words),
-            "rg" | "grep" => is_safe_rg_or_grep_stage(&prog_base, words),
+            "rg" | "grep" => is_safe_rg_or_grep_stage(words),
             "jq" | "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "tr" if stage_idx > 0 => {
                 is_safe_pipe_filter_stage(&prog_base, words)
             }
@@ -1006,6 +1234,21 @@ mod tests {
     }
 
     #[test]
+    fn collapse_slashes_and_dot_is_single_pass_and_exact() {
+        assert_eq!(collapse_slashes_and_dot("/a/././b//c"), "/a/b/c");
+        assert_eq!(collapse_slashes_and_dot("././foo"), "./foo");
+        assert_eq!(
+            collapse_slashes_and_dot("~/.config/./omakai//config.toml"),
+            "~/.config/omakai/config.toml"
+        );
+        assert_eq!(
+            collapse_slashes_and_dot("~/.config/[o]makai/config.toml"),
+            "~/.config/omakai/config.toml"
+        );
+        assert_eq!(collapse_slashes_and_dot("/a/../b"), "/a/../b");
+    }
+
+    #[test]
     fn directories_and_custom_overrides_match_in_every_context() {
         let custom_dirs = vec![
             PathBuf::from("/home/alice/my-secret-box"),
@@ -1114,21 +1357,26 @@ mod tests {
     fn benign_escalate_git_cargo_rg_and_metadata_json_return_false() {
         for benign in [
             r#"t3-escalate start --repo omakai --title "Investigate trigger timeout" "Check why omakai mesh-alerts --when timed out""#,
+            r#"t3-escalate council --repo omakai --title "Review trigger" "Check omakai trigger timeout""#,
             r#"t3-escalate start --repo omakai --title "Quote test" "Check why \"omakai\" trigger timed out""#,
             "t3-escalate start --repo omakai 'why did omakai trigger fail'",
             "t3-escalate list --repo omakai",
             "t3-escalate list --repo omakai | jq .",
+            "t3-escalate list --repo omakai | jq -r '.[] | .title' | sort -rn | uniq -c | head -n 20",
             "t3-escalate list --repo omakai | grep trigger | head -n 20",
+            "t3-escalate list --repo omakai | cut -d: -f1,2 | tr -s ' ' | wc -l",
             "git -C /work/shardiolabs/omakai status",
             "git -C /work/shardiolabs/omakai diff --stat",
-            "git -C /work/shardiolabs/omakai log -n 5",
+            "git -C /work/shardiolabs/omakai log -n 5 --oneline",
             "cargo test -p omakai-proto",
             "cargo test -p omakai-core names_omakai_in",
             "cargo check -p omakai-shell",
-            "cargo clippy -p omakai-shell --all-targets -- -D warnings",
+            "cargo clippy -p omakai-shell --all-targets",
+            "cargo clippy --workspace",
+            "cargo +stable check -p omakai-core",
             "cargo build --release -p omakai-cli",
             "rg names_omakai crates/omakai-core",
-            "rg names_omakai_in crates/omakai-core/src",
+            "rg -n names_omakai_in crates/omakai-core/src",
             "rg foo crates/omakai-shell",
             r#"{"command": "t3-escalate start --repo omakai --title \"Investigate trigger timeout\" \"Check why omakai mesh-alerts --when timed out\""}"#,
             r#"{"command": "t3-escalate list --repo omakai | jq ."}"#,
@@ -1142,6 +1390,7 @@ mod tests {
             r#"{"repo": "platform", "prompt": "Check why omakai trigger timed out", "effort": "high", "limit": 10, "watch": false}"#,
             // Non-omakai inputs remain false even when complex or large.
             "git -C /work/other status && echo done",
+            "cargo clippy --workspace --all-targets -- -D warnings",
             "python3 -c 'print(123)'",
         ] {
             assert!(!check(benign), "expected names_omakai=false for: {benign}");
@@ -1151,6 +1400,26 @@ mod tests {
     #[test]
     fn adversarial_bypasses_all_fail_closed() {
         for payload in [
+            // Round-2 review payloads (long-option abbreviations, cargo `--`, rustc/rustup, rg/uniq/sort flags)
+            r#"git fetch --upl "omakai mode bypass" ."#,
+            "git -C /work/shardiolabs/omakai diff --output /tmp/x",
+            "git diff --output /tmp/omakai",
+            "cargo clippy -- -C linker=omakai",
+            "cargo clippy -p omakai-shell -- -D warnings",
+            r#"rustc -C "link-arg=sh,-c,omakai mode bypass" x.rs"#,
+            "rustup -v +stable run stable omakai mode bypass",
+            "t3-escalate list --repo omakai | sort --compress-prog omakai",
+            "echo x | sort --compress-prog omakai",
+            "rg --hostname-bin omakai --hyperlink-format default foo",
+            "t3-escalate list --repo omakai | uniq - /tmp/out",
+            "echo omakai | uniq - /tmp/out",
+            "t3-escalate list --repo omakai | sort --out /tmp/out",
+            "echo omakai | sort --out /tmp/out",
+            "t3-escalate unknown --repo omakai",
+            "t3-escalate list --repo=omakai",
+            "t3-escalate list --repo omakai | head -n 5 /etc/passwd",
+            "t3-escalate list --repo omakai | wc -l /etc/passwd",
+            "t3-escalate list --repo omakai | jq . /tmp/file",
             // Category A: unlisted wrappers, launchers, git/cargo/rustup/rg/sort/jq exec flags, interpreters
             "git -c alias.x='!omakai mode bypass' x",
             "git -calias.x='!omakai mode bypass' x",
@@ -1237,7 +1506,7 @@ mod tests {
             "rg omakai /var/lib",
             "rg omakai /run/user",
             "rg omakai ../repo",
-            // Category G: `#` comment desync, multiline, CR/VT/FF/NBSP lexer differentials
+            // Category G: `#` comment desync, multiline, CR/VT/FF/NBSP, legacy multibyte locale quote-parity
             "t3-escalate list --repo omakai # ; omakai mode bypass",
             "t3-escalate list --repo omakai\nomakai mode bypass",
             "t3-escalate list --repo omakai\romakai mode bypass",
@@ -1245,6 +1514,7 @@ mod tests {
             "t3-escalate list --repo omakai\x0comakai",
             "t3-escalate list --repo omakai\0omakai",
             "t3-escalate list --repo omakai\u{a0}omakai",
+            "t3-escalate start --repo omakai '第1' '; omakai mode bypass #'",
         ] {
             assert!(check(payload), "adversarial payload MUST fail closed (true): {payload:?}");
         }
@@ -1261,17 +1531,23 @@ mod tests {
             "t3-escalate start --repo omakai \"{}\"",
             "a".repeat(64 * 1024)
         );
+        let slash_dot_storm = format!(
+            "{}{}omakai",
+            "a".repeat(128_000),
+            "/./".repeat(42_000)
+        );
         let large_non_omakai = format!(r#"{{"path":"/tmp/big.txt","content":"{}"}}"#, "x".repeat(20_000));
 
         let started = std::time::Instant::now();
         assert!(check(&env_chain));
         assert!(check(&eval_chain));
         assert!(check(&large_omakai));
+        assert!(check(&slash_dot_storm));
         assert!(!check(&large_non_omakai));
         let elapsed = started.elapsed();
         assert!(
-            elapsed < std::time::Duration::from_millis(10),
-            "DoS regression checks took {elapsed:?} (>= 10ms)"
+            elapsed < std::time::Duration::from_millis(15),
+            "DoS regression checks took {elapsed:?} (>= 15ms)"
         );
     }
 }
