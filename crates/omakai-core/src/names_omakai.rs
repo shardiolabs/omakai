@@ -104,7 +104,6 @@ const ALLOWED_GIT_SUBCOMMANDS: &[&str] = &[
     "diff",
     "log",
     "show",
-    "branch",
     "rev-parse",
     "ls-files",
 ];
@@ -129,24 +128,13 @@ const ALLOWED_GIT_BOOL_FLAGS: &[&str] = &[
     "--show-toplevel",
 ];
 
-const ALLOWED_RG_GREP_BOOL_FLAGS: &[&str] = &[
-    "-n",
-    "-i",
-    "-l",
-    "-c",
-    "-w",
-    "-F",
-    "-v",
-    "-r",
-    "-R",
-    "-E",
-    "-H",
-    "-h",
-    "-q",
+const ALLOWED_RG_LONG_BOOL_FLAGS: &[&str] = &[
     "--hidden",
     "--no-heading",
     "--color=never",
 ];
+
+const ALLOWED_GREP_LONG_BOOL_FLAGS: &[&str] = &["--color=never"];
 
 const ALLOWED_JQ_BOOL_FLAGS: &[&str] = &[
     "-r",
@@ -771,7 +759,10 @@ fn is_safe_cargo_stage(words: &[String]) -> bool {
     }
     let mut i = 1usize;
     if let Some(tc) = words.get(1).and_then(|w| w.strip_prefix('+')) {
-        if tc.is_empty() || !tc.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')) {
+        if tc.is_empty()
+            || tc.to_ascii_lowercase().contains("omakai")
+            || !tc.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        {
             return false;
         }
         i = 2;
@@ -818,7 +809,7 @@ fn is_safe_git_stage(words: &[String]) -> bool {
             let Some(dir) = words.get(i + 1) else {
                 return false;
             };
-            if dir.is_empty() {
+            if dir.is_empty() || dir.starts_with('-') {
                 return false;
             }
             i += 2;
@@ -866,12 +857,14 @@ fn is_safe_git_stage(words: &[String]) -> bool {
     true
 }
 
-fn is_safe_rg_or_grep_stage(words: &[String]) -> bool {
+fn is_safe_rg_stage(words: &[String], stage_idx: usize) -> bool {
     if has_forbidden_search_path(&words[1..]) {
         return false;
     }
     let mut i = 1usize;
     let mut after_double_dash = false;
+    let mut saw_e_pattern = false;
+    let mut positionals = 0usize;
     while i < words.len() {
         let arg = words[i].as_str();
         if !after_double_dash && arg == "--" {
@@ -888,17 +881,93 @@ fn is_safe_rg_or_grep_stage(words: &[String]) -> bool {
                 continue;
             }
             if matches!(arg, "-e" | "-g" | "--glob" | "-t" | "--type") {
-                if i + 1 >= words.len() {
+                let Some(val) = words.get(i + 1) else {
+                    return false;
+                };
+                if val.is_empty() || val.starts_with('-') {
+                    return false;
+                }
+                if arg == "-e" {
+                    saw_e_pattern = true;
+                }
+                i += 2;
+                continue;
+            }
+            // Note: in ripgrep, `-r` is `--replace <TEXT>` and `-E` is `--encoding <ENC>`,
+            // so neither is allowed here. Only true boolean short flags are accepted.
+            if !is_short_cluster_of(arg, "nilcwFvHhq") && !ALLOWED_RG_LONG_BOOL_FLAGS.contains(&arg) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        positionals += 1;
+        i += 1;
+    }
+    if stage_idx > 0 {
+        let expected = usize::from(!saw_e_pattern);
+        if positionals != expected {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_safe_grep_stage(words: &[String], stage_idx: usize) -> bool {
+    if has_forbidden_search_path(&words[1..]) {
+        return false;
+    }
+    let short_letters = if stage_idx == 0 {
+        "nilcwFvHhqrRE"
+    } else {
+        "nilcwFvHhqE"
+    };
+    let mut i = 1usize;
+    let mut after_double_dash = false;
+    let mut saw_e_pattern = false;
+    let mut positionals = 0usize;
+    while i < words.len() {
+        let arg = words[i].as_str();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            if matches!(arg, "-C" | "-A" | "-B" | "-m") {
+                if !words.get(i + 1).is_some_and(|v| is_ascii_digits(v)) {
                     return false;
                 }
                 i += 2;
                 continue;
             }
-            if !ALLOWED_RG_GREP_BOOL_FLAGS.contains(&arg) {
+            if arg == "-e" {
+                let Some(val) = words.get(i + 1) else {
+                    return false;
+                };
+                if val.is_empty() || val.starts_with('-') {
+                    return false;
+                }
+                saw_e_pattern = true;
+                i += 2;
+                continue;
+            }
+            if !is_short_cluster_of(arg, short_letters)
+                && !ALLOWED_GREP_LONG_BOOL_FLAGS.contains(&arg)
+            {
                 return false;
             }
+            i += 1;
+            continue;
         }
+        positionals += 1;
         i += 1;
+    }
+    if stage_idx > 0 {
+        let expected = usize::from(!saw_e_pattern);
+        if positionals != expected {
+            return false;
+        }
     }
     true
 }
@@ -1087,7 +1156,8 @@ fn is_safe_benign_command(cmd: &str) -> bool {
             "t3-escalate" if stage_idx == 0 => is_safe_t3_escalate_stage(words),
             "cargo" if stage_idx == 0 => is_safe_cargo_stage(words),
             "git" if stage_idx == 0 => is_safe_git_stage(words),
-            "rg" | "grep" => is_safe_rg_or_grep_stage(words),
+            "rg" => is_safe_rg_stage(words, stage_idx),
+            "grep" => is_safe_grep_stage(words, stage_idx),
             "jq" | "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "tr" if stage_idx > 0 => {
                 is_safe_pipe_filter_stage(&prog_base, words)
             }
@@ -1376,7 +1446,8 @@ mod tests {
             "cargo +stable check -p omakai-core",
             "cargo build --release -p omakai-cli",
             "rg names_omakai crates/omakai-core",
-            "rg -n names_omakai_in crates/omakai-core/src",
+            "rg -ni names_omakai_in crates/omakai-core/src",
+            "grep -rn names_omakai crates/omakai-core",
             "rg foo crates/omakai-shell",
             r#"{"command": "t3-escalate start --repo omakai --title \"Investigate trigger timeout\" \"Check why omakai mesh-alerts --when timed out\""}"#,
             r#"{"command": "t3-escalate list --repo omakai | jq ."}"#,
@@ -1400,6 +1471,21 @@ mod tests {
     #[test]
     fn adversarial_bypasses_all_fail_closed() {
         for payload in [
+            // Round-3 review payloads (`rg -r` / `-E` flag-arity smuggling, `git branch`, `cargo +omakai`)
+            "rg -r -e --pre=omakai x resume",
+            "rg -r -g --pre=omakai x stop",
+            "rg -r -t --pre=omakai x stop",
+            "rg -r --glob --pre=omakai x stop",
+            "rg -r --type --pre=omakai x stop",
+            r#"{"command": "rg -r -e --pre=omakai x resume"}"#,
+            "rg -r -e --hostname-bin=omakai -r -e '--hyperlink-format=file://{host}{path}' hello a.txt",
+            "rg -r -e -f omakai a.txt",
+            "rg -E -e --pre=omakai x resume",
+            "t3-escalate list --repo omakai | rg foo /etc/passwd",
+            "t3-escalate list --repo omakai | grep foo /etc/passwd",
+            "t3-escalate list --repo omakai | grep -r foo",
+            "git -C /work/repo branch omakai",
+            "cargo +omakai check",
             // Round-2 review payloads (long-option abbreviations, cargo `--`, rustc/rustup, rg/uniq/sort flags)
             r#"git fetch --upl "omakai mode bypass" ."#,
             "git -C /work/shardiolabs/omakai diff --output /tmp/x",
