@@ -6,6 +6,7 @@ pub mod config;
 pub mod image;
 pub mod message;
 pub mod model;
+mod names_omakai;
 pub mod reply;
 pub mod skill;
 pub mod tool;
@@ -23,6 +24,7 @@ pub use reply::{
 pub use skill::{SkillMeta, SkillSource};
 pub use tool::{
     ApprovalJudge, Approver, JudgeRequest, JudgeVerdict, Risk, RiskDecision, SecretOutcome, SecretRequester, Tool,
-    ToolCtx, ToolOutput, ToolProvider, QUESTION_TEXT_CHARS, excerpt, names_omakai, names_omakai_in,
+    ToolCtx, ToolOutput, ToolProvider, QUESTION_TEXT_CHARS, excerpt, names_omakai, names_omakai_command,
+    names_omakai_command_in, names_omakai_in,
 };
 pub use tokio_util::sync::CancellationToken;

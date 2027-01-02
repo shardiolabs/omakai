@@ -75,7 +75,7 @@ pub fn shell_risk_all(command: &str) -> Verdict {
 /// Why a shell command must ALWAYS ask the person (never bypassed by `bypass`, `AllowSession`,
 /// or `auto` mode), or `None` for ordinary commands.
 pub fn always_ask_reason(command: &str) -> Option<&'static str> {
-    if omakai_core::names_omakai(command) {
+    if omakai_core::names_omakai_command(command) {
         return Some(OWN_FILES);
     }
     always_ask_desktop_reason(command)
@@ -212,7 +212,7 @@ pub fn never_auto_non_omakai_reason(command: &str) -> Option<&'static str> {
 
 #[doc(hidden)]
 pub fn never_auto_reason_in(command: &str, dirs: &[std::path::PathBuf], home: &std::path::Path) -> Option<&'static str> {
-    if omakai_core::names_omakai_in(command, dirs, home) {
+    if omakai_core::names_omakai_command_in(command, dirs, home) {
         return Some(OWN_FILES);
     }
     never_auto_non_omakai_reason(command)
@@ -4448,11 +4448,36 @@ mod tests {
 
     #[test]
     fn omakai_self_control_and_lock_session_always_ask() {
-        for cmd in ["omakai mode bypass", "omakai approve ap-123", "loginctl lock-session"] {
+        for cmd in [
+            "omakai mode bypass",
+            "omakai approve ap-123",
+            "loginctl lock-session",
+            "bash -c 'omakai trigger remove x'",
+            r#"om"ak"ai status"#,
+            "cat ~/.config/omakai/config.toml",
+            "pkill omakaid",
+            "systemctl --user stop omakai.service",
+            "OMAKAI_CONFIG_DIR=/tmp ls",
+            "./target/release/omakai status",
+        ] {
             let dec = shell_risk_decision(cmd);
             assert_eq!(dec.risk, Risk::Ask, "{cmd}");
             assert!(dec.always_ask, "{cmd}");
             assert!(!dec.auto_judgeable, "{cmd}");
+        }
+
+        // Benign repo, crate, path, and prose mentions stay plain Ask (`always_ask == false`, `auto_judgeable == true`).
+        for benign in [
+            r#"t3-escalate start --repo omakai "investigate omakai trigger""#,
+            "t3-escalate list --repo omakai",
+            "git -C /work/shardiolabs/omakai status",
+            "cargo test -p omakai-proto",
+            "rg foo crates/omakai-shell",
+        ] {
+            let dec = shell_risk_decision(benign);
+            assert_eq!(dec.risk, Risk::Ask, "{benign}");
+            assert!(!dec.always_ask, "{benign} must not set always_ask");
+            assert!(dec.auto_judgeable, "{benign} must remain auto_judgeable");
         }
     }
 
