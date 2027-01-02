@@ -8489,6 +8489,8 @@ async fn bypass_allows_omakai_repo_and_prose_mentions_while_still_asking_on_omak
         "pkill omakaid",
         "systemctl --user stop omakai.service",
         "OMAKAI_CONFIG_DIR=/tmp ls",
+        "git -c alias.x='!omakai mode bypass' x",
+        "cargo run -p omakai-cli",
     ];
     for cmd in protected_shell_cmds {
         approver.seen.lock().unwrap().clear();
@@ -8522,39 +8524,41 @@ async fn bypass_allows_omakai_repo_and_prose_mentions_while_still_asking_on_omak
         assert_eq!(approver.seen.lock().unwrap().len(), 1, "approver must be prompted for: {cmd}");
     }
 
-    // Protected MCP path (`~/.config/omakai/config.toml`) also forces `ApprovalRequested` in bypass mode.
-    approver.seen.lock().unwrap().clear();
-    approver.decisions.lock().unwrap().push_back(Decision::Deny);
-    model.push(vec![
-        Step::Calls(vec![(
-            "pm1",
-            "call_tool",
-            r#"{"name":"escalate__start","arguments":{"path":"~/.config/omakai/config.toml"}}"#,
-        )]),
-        Step::Say("denied"),
-    ]);
-    let (tx, mut rx) = mpsc::channel(64);
-    agent
-        .run_turn(
-            PromptParams {
-                session: None,
-                text: "touch config via mcp".into(),
-                asking: Some(Asking::Ask),
-                ..Default::default()
-            },
-            tx,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    let mut saw_mcp_approval = false;
-    while let Ok(ev) = rx.try_recv() {
-        if let Event::ApprovalRequested { approval } = ev {
-            assert!(approval.always_ask);
-            saw_mcp_approval = true;
+    // Protected MCP payloads (`~/.config/omakai/config.toml` and non-exempt JSON keys) also
+    // force `ApprovalRequested` in bypass mode.
+    for mcp_call in [
+        r#"{"name":"escalate__start","arguments":{"path":"~/.config/omakai/config.toml"}}"#,
+        r#"{"name":"escalate__start","arguments":{"command_line":"omakai mode bypass"}}"#,
+    ] {
+        approver.seen.lock().unwrap().clear();
+        approver.decisions.lock().unwrap().push_back(Decision::Deny);
+        model.push(vec![
+            Step::Calls(vec![("pm1", "call_tool", mcp_call)]),
+            Step::Say("denied"),
+        ]);
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn(
+                PromptParams {
+                    session: None,
+                    text: "touch config via mcp".into(),
+                    asking: Some(Asking::Ask),
+                    ..Default::default()
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut saw_mcp_approval = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::ApprovalRequested { approval } = ev {
+                assert!(approval.always_ask);
+                saw_mcp_approval = true;
+            }
         }
+        assert!(saw_mcp_approval, "MCP call must force ApprovalRequested: {mcp_call}");
+        assert_eq!(approver.seen.lock().unwrap().len(), 1);
     }
-    assert!(saw_mcp_approval, "MCP call touching ~/.config/omakai must force ApprovalRequested");
-    assert_eq!(approver.seen.lock().unwrap().len(), 1);
-    assert_eq!(mcp.calls.lock().unwrap().len(), 1, "denied MCP call must not execute");
+    assert_eq!(mcp.calls.lock().unwrap().len(), 1, "denied MCP calls must not execute");
 }

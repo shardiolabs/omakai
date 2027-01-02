@@ -176,17 +176,6 @@ fn strip_wrapper_flags<'a>(wrapper: &Wrapper, args: &'a [String]) -> Vec<&'a Str
     args[i..].iter().collect()
 }
 
-const OWN_OMAKAI_REASON: &str =
-    "it names Omakai's own command, settings or files, which only you may change";
-
-fn mentions_omakai_word(text: &str) -> bool {
-    text.chars()
-        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
-        .collect::<String>()
-        .to_ascii_lowercase()
-        .contains("omakai")
-}
-
 fn run_verdict(catalog: &Catalog, entry: &CommandEntry, args: &[String], depth: usize, all_root: bool) -> Verdict {
     let verdict = entry.risk();
     if verdict.risk == Risk::Deny {
@@ -215,9 +204,7 @@ fn run_verdict(catalog: &Catalog, entry: &CommandEntry, args: &[String], depth: 
                     verdict
                 }
             } else {
-                let always_why = policy::always_ask_reason(&joined)
-                    .or_else(|| mentions_omakai_word(&joined).then_some(OWN_OMAKAI_REASON));
-                let verdict = if let Some(why) = always_why {
+                let verdict = if let Some(why) = policy::always_ask_reason(&joined) {
                     stricter(verdict, Verdict::ask_always(why))
                 } else {
                     verdict
