@@ -281,20 +281,105 @@ impl Unattended {
     }
 }
 
+/// Return a per-character mask marking characters strictly inside a closed POSIX
+/// single-quoted literal (`'...'`), or `None` when `t` has unclosed quotes, multiline or
+/// control characters, comments, or unquoted/double-quoted shell expansions that could
+/// alter quote boundaries. Returning `None` fails closed to strict unquoted matching.
+fn single_quoted_mask(t: &[char]) -> Option<Vec<bool>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuoteState {
+        Unquoted,
+        Single,
+        Double,
+    }
+
+    if t.iter().any(|&c| (c.is_control() && c != '\t') || (!c.is_ascii() && c.is_whitespace())) {
+        return None;
+    }
+
+    let mut mask = vec![false; t.len()];
+    let mut state = QuoteState::Unquoted;
+    let mut i = 0;
+    while i < t.len() {
+        let c = t[i];
+        match state {
+            QuoteState::Unquoted => match c {
+                '\\' => {
+                    if i + 1 >= t.len() {
+                        return None;
+                    }
+                    i += 2;
+                }
+                '\'' => {
+                    state = QuoteState::Single;
+                    i += 1;
+                }
+                '"' => {
+                    state = QuoteState::Double;
+                    i += 1;
+                }
+                '`' | '#' => return None,
+                '$' if matches!(t.get(i + 1), Some('\'' | '"' | '(' | '{' | '[')) => {
+                    return None;
+                }
+                _ => {
+                    i += 1;
+                }
+            },
+            QuoteState::Single => {
+                if c == '\'' {
+                    state = QuoteState::Unquoted;
+                } else {
+                    mask[i] = true;
+                }
+                i += 1;
+            }
+            QuoteState::Double => match c {
+                '\\' => {
+                    if i + 1 >= t.len() {
+                        return None;
+                    }
+                    i += 2;
+                }
+                '"' => {
+                    state = QuoteState::Unquoted;
+                    i += 1;
+                }
+                '`' => return None,
+                '$' if matches!(t.get(i + 1), Some('(' | '{' | '[')) => {
+                    return None;
+                }
+                _ => {
+                    i += 1;
+                }
+            },
+        }
+    }
+
+    (state == QuoteState::Unquoted).then_some(mask)
+}
+
 /// `*` matches any run of characters that cannot start another command: a pattern like
-/// `gio trash *` must not also cover `gio trash x; rm -rf ~`. Everything else matches itself.
+/// `gio trash *` must not also cover `gio trash x; rm -rf ~`, while inert punctuation
+/// strictly inside a closed POSIX single-quoted argument (`--body '{"reason":"a; b"}'`)
+/// is allowed. Everything else matches itself.
 /// Uses O(P * T) dynamic programming so multi-wildcard patterns cannot trigger backtracking DoS.
 fn glob(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let n = t.len();
+    let single_quoted = single_quoted_mask(&t);
+    let is_single_quoted = |j: usize| -> bool { single_quoted.as_ref().is_some_and(|m| m[j]) };
     // Can a wildcard step over `t[j]` (and not form `$()` with `t[j-1]`)?
     let wild_ok = |j: usize| -> bool {
+        if is_single_quoted(j) {
+            return true;
+        }
         let c = t[j];
         if matches!(c, ';' | '&' | '|' | '`' | '\n' | '>' | '<') {
             return false;
         }
-        if c == '(' && j > 0 && t[j - 1] == '$' {
+        if c == '(' && j > 0 && t[j - 1] == '$' && !is_single_quoted(j - 1) {
             return false;
         }
         true
@@ -308,8 +393,10 @@ fn glob(pattern: &str, text: &str) -> bool {
             next[0] = dp[0];
             for j in 0..n {
                 // Either `*` matched empty at `j + 1`, or extended a prior match by `t[j]`.
-                // Also reject a wildcard that splits `$(` by matching `$` at the boundary.
-                let extends = next[j] && wild_ok(j) && !(t[j] == '$' && t.get(j + 1) == Some(&'('));
+                // Also reject a wildcard that splits unquoted `$(` by matching `$` at the boundary.
+                let splits_cmd_subst =
+                    !is_single_quoted(j) && t[j] == '$' && t.get(j + 1) == Some(&'(');
+                let extends = next[j] && wild_ok(j) && !splits_cmd_subst;
                 next[j + 1] = dp[j + 1] || extends;
             }
         } else {
@@ -1216,6 +1303,44 @@ mod tests {
         assert!(glob("a*c*e", "abcde") && !glob("a*c*e", "abcd") && glob("*", "anything") && glob("a*", "a") && !glob("*", "a;b"));
         // Reject `$()` even when `$` falls at the boundary before `(`.
         assert!(!glob("echo *(id)", "echo $(id)"));
+        // Single-quoted arguments (such as JSON `--body '{...}'` payloads) may carry inert
+        // punctuation (`;`, `&`, `|`, `>`, `<`, backticks, `$(...)`) without letting a second
+        // unquoted command or double-quoted expansion slip past.
+        let ops = Unattended {
+            allow: vec!["shardio-ops-responder *".into()],
+            pretend: false,
+            allow_tainted_writes: true,
+        };
+        assert!(ops.allows(
+            "shell",
+            r#"shardio-ops-responder proposals-create --body '{"action":"node.quarantine","targets":["node_kdxMWF","node_3f8fG7"],"reason":"demanded live model has 0 capacity; held-out pairs -> probe & check | <none> `ok` $(inert)"}'"#,
+        ));
+        assert!(ops.allows(
+            "shell",
+            r#"shardio-ops-responder episode-claim mep_1 --body '{"note":"it'\''s flapping; check peer"}'"#,
+        ));
+        assert!(ops.allows("shell", r#"shardio-ops-responder list --note "cost is $" --body '{"a":"x;y"}'"#));
+        assert!(glob("echo *(id)*", "echo '$(id)'") && !glob("echo *(id)*", "echo $(id)"));
+        for sneaky_quoted in [
+            r#"shardio-ops-responder proposals-create --body '{"reason":"a; b"}'; rm -rf ~"#,
+            r#"shardio-ops-responder proposals-create --body '{"reason":"a; b"}' && rm -rf ~"#,
+            r#"shardio-ops-responder proposals-create --body '{"reason":"a; b"}' | sh"#,
+            r#"shardio-ops-responder proposals-create --body '{"reason":"a\'; rm -rf ~"#,
+            "shardio-ops-responder 'it'\\\\\\'; rm -rf ~",
+            r#"shardio-ops-responder "foo '; rm -rf ~ ' bar""#,
+            r#"shardio-ops-responder "foo \" '; rm -rf ~ ' bar""#,
+            r#"shardio-ops-responder "$(echo '"') ; rm -rf ~ '""#,
+            r#"shardio-ops-responder "${x#'}; rm -rf ~""#,
+            r#"shardio-ops-responder "`echo '` ; rm -rf ~ '""#,
+            r#"shardio-ops-responder $'a\'; rm -rf ~'"#,
+            r#"shardio-ops-responder $"a; rm -rf ~""#,
+            "shardio-ops-responder # ' ; rm -rf ~ '",
+            "shardio-ops-responder 'unclosed ; rm -rf ~",
+            "shardio-ops-responder 'multiline\n; rm -rf ~'",
+            "shardio-ops-responder 'trailing;ok' \\",
+        ] {
+            assert!(!ops.allows("shell", sneaky_quoted), "{sneaky_quoted}");
+        }
         // Multi-wildcard mismatch must not backtrack exponentially.
         assert!(!glob("a*a*a*a*a*a*a*a*a*z", &"a".repeat(80)));
 
