@@ -282,12 +282,12 @@ impl Unattended {
 }
 
 /// Return a per-character mask marking characters strictly inside a closed POSIX
-/// single-quoted literal (`'...'`), or `None` when `t` has unclosed quotes, multiline or
-/// control characters, non-ASCII characters outside single quotes (preventing legacy
-/// GBK/BIG5/SJIS/GB18030 `0x5C` trail-byte backslash confusion, while `0x27` `'` is `< 0x30`
-/// and never a trail byte inside `'...'`), comments, or unquoted/double-quoted shell
-/// expansions that could alter quote boundaries. Returning `None` fails closed to strict
-/// unquoted matching.
+/// single-quoted literal (`'...'`), or `None` when `t` contains any non-ASCII character
+/// (preventing legacy multibyte locale quote/backslash swallowing such as GBK `0x5C` trail
+/// bytes or GB18030 / EUC-TW incomplete sequences swallowing a closing `'`), multiline or
+/// control characters, unclosed quotes, comments, or unquoted/double-quoted shell expansions
+/// that could alter quote boundaries. Returning `None` fails closed to strict unquoted
+/// matching (so non-ASCII text without shell metacharacters continues to match as before).
 fn single_quoted_mask(t: &[char]) -> Option<Vec<bool>> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum QuoteState {
@@ -296,7 +296,7 @@ fn single_quoted_mask(t: &[char]) -> Option<Vec<bool>> {
         Double,
     }
 
-    if t.iter().any(|&c| c.is_control() && c != '\t') {
+    if !t.iter().all(|&c| c.is_ascii() && (!c.is_control() || c == '\t')) {
         return None;
     }
 
@@ -306,34 +306,29 @@ fn single_quoted_mask(t: &[char]) -> Option<Vec<bool>> {
     while i < t.len() {
         let c = t[i];
         match state {
-            QuoteState::Unquoted => {
-                if !c.is_ascii() {
-                    return None;
-                }
-                match c {
-                    '\\' => {
-                        if i + 1 >= t.len() || !t[i + 1].is_ascii() {
-                            return None;
-                        }
-                        i += 2;
-                    }
-                    '\'' => {
-                        state = QuoteState::Single;
-                        i += 1;
-                    }
-                    '"' => {
-                        state = QuoteState::Double;
-                        i += 1;
-                    }
-                    '`' | '#' => return None,
-                    '$' if matches!(t.get(i + 1), Some('\'' | '"' | '(' | '{' | '[')) => {
+            QuoteState::Unquoted => match c {
+                '\\' => {
+                    if i + 1 >= t.len() {
                         return None;
                     }
-                    _ => {
-                        i += 1;
-                    }
+                    i += 2;
                 }
-            }
+                '\'' => {
+                    state = QuoteState::Single;
+                    i += 1;
+                }
+                '"' => {
+                    state = QuoteState::Double;
+                    i += 1;
+                }
+                '`' | '#' => return None,
+                '$' if matches!(t.get(i + 1), Some('\'' | '"' | '(' | '{' | '[')) => {
+                    return None;
+                }
+                _ => {
+                    i += 1;
+                }
+            },
             QuoteState::Single => {
                 if c == '\'' {
                     state = QuoteState::Unquoted;
@@ -342,30 +337,25 @@ fn single_quoted_mask(t: &[char]) -> Option<Vec<bool>> {
                 }
                 i += 1;
             }
-            QuoteState::Double => {
-                if !c.is_ascii() {
-                    return None;
-                }
-                match c {
-                    '\\' => {
-                        if i + 1 >= t.len() || !t[i + 1].is_ascii() {
-                            return None;
-                        }
-                        i += 2;
-                    }
-                    '"' => {
-                        state = QuoteState::Unquoted;
-                        i += 1;
-                    }
-                    '`' => return None,
-                    '$' if matches!(t.get(i + 1), Some('(' | '{' | '[')) => {
+            QuoteState::Double => match c {
+                '\\' => {
+                    if i + 1 >= t.len() {
                         return None;
                     }
-                    _ => {
-                        i += 1;
-                    }
+                    i += 2;
                 }
-            }
+                '"' => {
+                    state = QuoteState::Unquoted;
+                    i += 1;
+                }
+                '`' => return None,
+                '$' if matches!(t.get(i + 1), Some('(' | '{' | '[')) => {
+                    return None;
+                }
+                _ => {
+                    i += 1;
+                }
+            },
         }
     }
 
@@ -1322,8 +1312,8 @@ mod tests {
         assert!(!u.allows("shell", "gio trash ${ (rm -rf ~) }"));
         assert!(!u.allows("shell", r#"gio trash ${x:=a["$"(cmd)]} $[x]"#));
         assert!(!u.allows("shell", r#"gio trash ${x:="$"(cmd)} ${x@P}"#));
-        // Single-quoted arguments (such as JSON `--body '{...}'` payloads) may carry inert
-        // punctuation (`;`, `&`, `|`, `>`, `<`, backticks, `$(...)`, `${...}`, `$[...]`, Unicode, NBSP)
+        // Single-quoted ASCII arguments (such as JSON `--body '{...}'` payloads) may carry inert
+        // punctuation (`;`, `&`, `|`, `>`, `<`, backticks, `$(...)`, `${...}`, `$[...]`)
         // without letting a second unquoted command, legacy-locale multibyte escape, or double-quoted expansion slip past.
         let ops = Unattended {
             allow: vec!["shardio-ops-responder *".into()],
@@ -1336,7 +1326,12 @@ mod tests {
         ));
         assert!(ops.allows(
             "shell",
-            "shardio-ops-responder proposals-create --body '{\"note\":\"100\u{00a0}ms\u{202f}— café; ok\"}'",
+            r#"shardio-ops-responder proposals-create --body '{"note":"100\u00a0ms \u2014 cafe; ok"}'"#,
+        ));
+        // Non-ASCII text without shell metacharacters continues to pass via strict matching.
+        assert!(ops.allows(
+            "shell",
+            "shardio-ops-responder proposals-create --body '{\"note\":\"Faro — Operations Lead\"}'",
         ));
         assert!(ops.allows(
             "shell",
@@ -1354,6 +1349,9 @@ mod tests {
             "shardio-ops-responder 'it'\\\\\\'; rm -rf ~",
             "shardio-ops-responder あ\\' 'x; rm -rf ~ #'",
             "shardio-ops-responder \"あ\\\"\" '; rm -rf ~ #'",
+            "shardio-ops-responder proposals-create --body '{\"reason\":\"ok\"}' --note '第1' '; pwn #'",
+            "shardio-ops-responder list --note '100\u{202f}5' '; pwn #'",
+            "shardio-ops-responder list --note '𐎢' '; pwn #'",
             r#"shardio-ops-responder "foo '; rm -rf ~ ' bar""#,
             r#"shardio-ops-responder "foo \" '; rm -rf ~ ' bar""#,
             r#"shardio-ops-responder "$(echo '"') ; rm -rf ~ '""#,
